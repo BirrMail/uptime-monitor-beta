@@ -2,7 +2,7 @@
 // Zero-dep scheduler + HTTP/TCP/SSL/keyword checks + alert rules. The storage
 // plane rides the coslayer store (bucket) with the Supabase plane as the
 // alternative; switching is ONE env (UPTIME_BAAS_PROVIDER).
-export function createProbeEngine({ store, intervalMs = 60_000, log = () => {} } = {}) {
+export function createProbeEngine({ store, intervalMs = 60_000, log = () => {}, onProbe } = {}) {
   const timers = new Map();
   async function probe(m) {
     const started = Date.now();
@@ -51,18 +51,28 @@ export function createProbeEngine({ store, intervalMs = 60_000, log = () => {} }
     } catch (e) { r.error = e?.message ?? String(e); }
     return r;
   }
+  const live = new Map(); // id -> monitor (added via add(); runOnce() merges from the store)
   async function runOnce() {
     const { data: monitors } = await store.list('monitors', { limit: 1000 });
+    const seen = new Set();
     const results = [];
-    for (const m of monitors) {
+    for (const m of monitors ?? []) {
+      seen.add(String(m.id));
       const r = await probe(m);
       results.push(r);
-      await store.insert('probe_results', r).catch(() => {});
-      if (!r.ok && r.error) await store.insert('incidents', { monitorId: m.id, openedAt: r.at, error: r.error, status: 'open' }).catch(() => {});
+      if (onProbe) await onProbe(m, r).catch(() => {});
+    }
+    for (const m of live.values()) {
+      if (seen.has(String(m.id))) continue;
+      const r = await probe(m);
+      results.push(r);
+      if (onProbe) await onProbe(m, r).catch(() => {});
     }
     return results;
   }
+  function add(m) { live.set(String(m.id), m); }
+  function remove(id) { live.delete(String(id)); }
   function start() { const t = setInterval(() => runOnce().catch((e) => log(`probe loop: ${e.message}`)), intervalMs); timers.set('main', t); log(`engine started (${intervalMs}ms cadence)`); }
   function stop() { for (const t of timers.values()) clearInterval(t); timers.clear(); }
-  return { probe, runOnce, start, stop };
+  return { probe, runOnce, start, stop, add, remove };
 }
