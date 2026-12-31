@@ -64,6 +64,9 @@
     refresh: 'M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6',
     heart: 'M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 1 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8z',
     plug: 'M9 3v6M15 3v6M6 9h12v3a6 6 0 0 1-12 0V9zM12 18v3',
+    download: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3',
+    users: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
+    card: 'M2 8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8zM2 10h20M6 15h4',
   };
   const ico = (name, size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICONS[name] || ''}"/></svg>`;
 
@@ -325,6 +328,7 @@
           <div class="form-error" id="auth-err" role="alert" hidden></div>
           <div class="form-actions"><button class="btn" type="submit" id="auth-go">${authMode === 'signup' ? 'Create organization' : 'Sign in'}</button></div>
         </form>
+        <p class="auth-links"><a href="/">← Back to the homepage</a></p>
         <p class="store-note">${health ? esc(`v${health.version} · store: ${health.store?.provider}${health.store?.memory ? ' (in-memory, ephemeral)' : ''}`) : 'server unreachable — retry shortly'}</p>
       </div>
     </div>`;
@@ -340,8 +344,8 @@
       btn.disabled = true;
       try {
         if (authMode === 'signup') {
-          await api('/auth/signup', { method: 'POST', body: { orgName: f.orgName.value, name: f.name.value, email: f.email.value, password: f.password.value } });
-          toast('Organization created — welcome');
+          const r = await api('/auth/signup', { method: 'POST', body: { orgName: f.orgName.value, name: f.name.value, email: f.email.value, password: f.password.value } });
+          toast((r.org?.approval ?? 'pending') === 'pending' ? 'Organization created — pending platform admin approval' : 'Organization created — welcome');
         } else {
           await api('/auth/login', { method: 'POST', body: { email: f.email.value, password: f.password.value, otp: authNeedsOtp ? f.otp.value : undefined } });
         }
@@ -375,6 +379,8 @@
     { section: 'channels', label: 'Alert channels', icon: 'bell', grp: 'Alerting' },
     { section: 'maintenance', label: 'Maintenance', icon: 'wrench', grp: 'Alerting' },
     { section: 'status', label: 'Status pages', icon: 'globe', grp: 'Publishing' },
+    { section: 'team', label: 'Team', icon: 'users', grp: 'Organization', adminOnly: true },
+    { section: 'billing', label: 'Billing and plans', icon: 'card', grp: 'Organization', adminOnly: true },
     { section: 'audit', label: 'Audit log', icon: 'list', grp: 'Admin', adminOnly: true },
     { section: 'settings', label: 'Settings', icon: 'gear', grp: 'Account' },
   ];
@@ -392,6 +398,7 @@
     })();
     app.innerHTML = `
     <div class="shell">
+      <div id="broadcast-root"></div>
       <header class="header">
         <button class="btn ghost sm menu-btn" id="menu-btn" aria-label="Toggle navigation">${ico('menu')}</button>
         <a class="logo" href="#/monitors"><span class="mark">${ico('pulse', 14)}</span> Uptime Monitor</a>
@@ -440,20 +447,36 @@
     monitors: renderMonitors, monitor: renderMonitorDetail, incidents: renderIncidents,
     channels: renderChannels, status: renderStatusPages, sla: renderSla,
     maintenance: renderMaintenance, audit: renderAudit, settings: renderSettings,
+    team: renderTeam, billing: renderBilling, onboarding: renderOnboarding,
   };
   const TITLES = {
     monitors: ['Monitors', 'probes, status bars and uptime'], monitor: ['Monitor', 'detail, SLA and incidents'],
-    incidents: ['Incidents', 'timeline with acknowledge'], channels: ['Alert channels', 'email, webhook (HMAC-signed), telegram'],
+    incidents: ['Incidents', 'timeline with acknowledge'], channels: ['Alert channels', 'email, webhook, telegram, slack, discord, teams'],
     status: ['Status pages', 'public pages and their editors'], sla: ['SLA reports', 'rolling uptime and latency percentiles'],
-    maintenance: ['Maintenance windows', 'recurring weekly alert suppression'], audit: ['Audit log', 'who changed what, when'],
+    maintenance: ['Maintenance windows', 'recurring and one-off alert suppression'], audit: ['Audit log', 'who changed what, when'],
     settings: ['Settings', 'profile, security, sessions and API keys'],
+    team: ['Team', 'invite teammates and manage roles'], billing: ['Billing and plans', 'subscription, checkout and invoices'],
+    onboarding: ['Welcome', 'guided setup for your organization'],
   };
-  function render() {
+  async function render() {
     if (!S.me) { renderAuth(); return; }
+    const approval = S.me.org?.approval ?? 'active';
+    if (approval !== 'active' && S.route.section !== 'pending') { location.hash = '#/pending'; S.route = parseHash(); }
+    if (approval === 'active' && S.route.section === 'pending') { location.hash = '#/monitors'; S.route = parseHash(); }
     S.route = parseHash();
     // '#/monitors/<id>' renders the detail section; plain '#/monitors' the grid
     if (S.route.section === 'monitors' && S.route.arg) S.route.section = 'monitor';
+    if (S.route.section === 'onboarding' && !isAdmin()) { location.hash = '#/monitors'; S.route = parseHash(); }
     if (!SECTIONS[S.route.section]) { location.hash = '#/monitors'; return; }
+    if (S.route.section === 'pending') { sseClose(); document.title = 'Pending approval — Uptime Monitor'; renderPending(); return; }
+    // G11 onboarding: first-run guided setup for newly approved orgs
+    if (approval === 'active' && S.me.org && S.me.org.onboarded !== true && isAdmin() && S.route.section !== 'onboarding') {
+      try {
+        const r = await api('/api/monitors');
+        if (!(r.data ?? []).length && !sessionStorage.getItem('um-onboarded')) { location.hash = '#/onboarding'; S.route = parseHash(); }
+        else { S.monitors = r.data ?? []; }
+      } catch { /* gate below handles it */ }
+    }
     if (!$('#main')) buildShell();
     else {
       // refresh active nav + store chip without rebuilding the whole shell
@@ -463,6 +486,7 @@
       if (chip && S.me.store) chip.textContent = `${S.me.store.provider ?? 'unknown'}${S.me.store.memory ? ' · ephemeral' : ''}`;
     }
     closeSidebar();
+    paintBroadcast();
     const [title, sub] = TITLES[S.route.section] ?? ['Uptime Monitor', ''];
     document.title = `${title} — Uptime Monitor`;
     SECTIONS[S.route.section]();
@@ -475,6 +499,7 @@
       <div class="page-head">
         <div><h2>Monitors</h2><div class="sub" id="mon-sub">loading…</div></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <a class="btn ghost sm" href="/api/export/monitors.csv" download title="Export monitors as CSV">${ico('download', 14)} CSV</a>
           <button class="btn ghost sm" id="mon-refresh" title="Refresh">${ico('refresh', 14)}</button>
           ${isAdmin() ? `<button class="btn" id="mon-new">${ico('plus', 14)} New monitor</button>` : ''}
         </div>
@@ -785,9 +810,15 @@
           <div class="row-actions">
             <button class="btn ghost sm" data-act="copy-badge">${ico('copy', 13)} Copy badge markdown</button>
             <a class="btn ghost sm" href="${esc(origin())}/badge/${esc(m.id)}.svg" target="_blank" rel="noopener">${ico('external', 13)} Open SVG</a>
+            <a class="btn ghost sm" href="/api/export/monitors/${esc(m.id)}/probes.csv" download>Probe CSV</a>
           </div>
         </div>
-        <img src="/badge/${esc(m.id)}.svg" alt="uptime badge for ${esc(m.name)}" style="margin-top:8px;height:20px" width="200">
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px">
+          <img src="/badge/${esc(m.id)}.svg" alt="uptime badge for ${esc(m.name)}" style="height:20px">
+          <img src="/badge/${esc(m.id)}.svg?style=flat&size=sm" alt="small flat badge" style="height:18px">
+          <img src="/badge/${esc(m.id)}.svg?style=plastic&size=lg" alt="large plastic badge" style="height:30px">
+        </div>
+        <p class="copy-hint" style="margin-top:6px">Sizes: ?size=sm|md|lg — styles: ?style=flat|rounded|plastic — cache-safe with ETag + max-age 60s.</p>
       </div>
       <div class="card">
         ${bucketsHtml(m.recent)}
@@ -871,6 +902,14 @@
         toast('Incident acknowledged');
       } catch (e) { toast(e.message, 'error'); }
     }));
+    main.querySelectorAll('[data-upd]').forEach((b) => b.addEventListener('click', () => {
+      const inc = S.detail.incidents.find((x) => String(x.id) === b.dataset.upd);
+      if (inc) incidentUpdateModal(inc);
+    }));
+    main.querySelectorAll('[data-pm]').forEach((b) => b.addEventListener('click', () => {
+      const inc = S.detail.incidents.find((x) => String(x.id) === b.dataset.pm);
+      if (inc) postMortemModal(inc);
+    }));
   }
 
   // ═════════════════════════════ INCIDENTS ═════════════════════════════════════
@@ -891,7 +930,8 @@
         ${inc.resolvedAt ? `<span>resolved ${esc(fmtAgo(inc.resolvedAt))} · lasted ${esc(fmtDur(inc.durationSec))}</span>` : ''}
         ${inc.ackBy ? `<span>acked by ${esc(inc.ackBy)}</span>` : ''}
       </div>
-      ${inc.status !== 'resolved' && isAdmin() ? `<div class="row-actions" style="margin-top:8px"><button class="btn ghost sm" data-ack="${esc(inc.id)}" ${inc.status === 'acknowledged' ? 'disabled' : ''}>${ico('check', 13)} ${inc.status === 'acknowledged' ? 'Acknowledged' : 'Acknowledge'}</button></div>` : ''}
+      ${(inc.updates ?? []).length ? `<div class="kv" style="margin-top:4px">${(inc.updates ?? []).length} update${(inc.updates ?? []).length === 1 ? '' : 's'}${inc.postMortem ? ' · post-mortem written' : ''}</div>` : (inc.postMortem ? '<div class="kv" style="margin-top:4px">post-mortem written</div>' : '')}
+      ${isAdmin() ? incidentActionsHtml(inc) : ''}
     </div>`;
   }
   async function renderIncidents() {
@@ -899,7 +939,9 @@
     main.innerHTML = `
       <div class="page-head">
         <div><h2>Incidents</h2><div class="sub">opened on failure, resolved on recovery, flapping suppressed</div></div>
-        <div style="display:flex;gap:8px;align-items:center">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <a class="btn ghost sm" href="/api/export/incidents.csv" download>CSV</a>
+          <a class="btn ghost sm" href="/api/export/incidents.json" download>JSON</a>
           <select id="inc-filter" aria-label="Filter incidents by status" style="max-width:180px">
             ${['all', 'open', 'acknowledged', 'resolved'].map((s) => `<option value="${s}" ${S.incFilter === s ? 'selected' : ''}>${s}</option>`).join('')}
           </select>
@@ -931,6 +973,14 @@
         paintIncidents();
         toast('Incident acknowledged');
       } catch (e) { toast(e.message, 'error'); }
+    }));
+    body.querySelectorAll('[data-upd]').forEach((b) => b.addEventListener('click', () => {
+      const inc = S.incidents.find((x) => String(x.id) === b.dataset.upd);
+      if (inc) incidentUpdateModal(inc);
+    }));
+    body.querySelectorAll('[data-pm]').forEach((b) => b.addEventListener('click', () => {
+      const inc = S.incidents.find((x) => String(x.id) === b.dataset.pm);
+      if (inc) postMortemModal(inc);
     }));
   }
 
@@ -1001,7 +1051,7 @@
       <form id="ch-form">
         <label for="ch-name">Name</label><input id="ch-name" required maxlength="80" value="${esc(v.name)}" placeholder="On-call webhook">
         <label for="ch-type">Type</label><select id="ch-type">
-          ${['webhook', 'email', 'telegram'].map((t) => `<option value="${t}" ${v.type === t ? 'selected' : ''}>${t}</option>`).join('')}
+          ${['webhook', 'email', 'slack', 'discord', 'teams', 'telegram'].map((t) => `<option value="${t}" ${v.type === t ? 'selected' : ''}>${t}</option>`).join('')}
         </select>
         <div id="ch-type-fields"></div>
         <div class="form-row">
@@ -1024,6 +1074,15 @@
       if (t === 'email') return `
         <label for="ch-target">Recipient email</label><input id="ch-target" type="email" value="${esc(v.target)}" placeholder="oncall@example.com">
         <p class="kv">Delivery rides the instance SMTP settings (SMTP_HOST/SMTP_USER/SMTP_PASS — see ENV.example). Without creds, email alerts are honestly skipped and logged.</p>`;
+      if (t === 'slack') return `
+        <label for="ch-target">Slack incoming webhook URL</label><input id="ch-target" value="${esc(v.target)}" placeholder="https://hooks.slack.com/services/...">
+        <p class="kv">Alerts post as formatted Slack messages (subject + body).</p>`;
+      if (t === 'discord') return `
+        <label for="ch-target">Discord webhook URL</label><input id="ch-target" value="${esc(v.target)}" placeholder="https://discord.com/api/webhooks/...">
+        <p class="kv">Alerts post as Discord messages from the Uptime Monitor webhook.</p>`;
+      if (t === 'teams') return `
+        <label for="ch-target">Microsoft Teams connector URL</label><input id="ch-target" value="${esc(v.target)}" placeholder="https://outlook.office.com/webhook/...">
+        <p class="kv">Alerts post as Teams message cards.</p>`;
       return `
         <label for="ch-bt">Bot token</label><input id="ch-bt" value="${esc(v.botToken)}" placeholder="123456:ABC-DEF...">
         <label for="ch-cid">Chat ID</label><input id="ch-cid" value="${esc(v.chatId)}" placeholder="-1001234567890">`;
@@ -1042,7 +1101,7 @@
         enabled: g('ch-enabled').checked,
       };
       if (t === 'webhook') { body.target = g('ch-target').value; body.secret = g('ch-secret').value; }
-      if (t === 'email') body.target = g('ch-target').value;
+      if (t === 'email' || t === 'slack' || t === 'discord' || t === 'teams') body.target = g('ch-target').value;
       if (t === 'telegram') { body.botToken = g('ch-bt').value; body.chatId = g('ch-cid').value; body.target = body.chatId; }
       const btn = g('ch-form').querySelector('button[type="submit"]');
       btn.disabled = true;
@@ -1052,7 +1111,7 @@
         if (existing) {
           const patch = { ...body };
           if (t !== 'webhook') delete patch.secret;
-          if (t !== 'telegram') { delete patch.botToken; }
+          if (t !== 'telegram') { delete patch.botToken; delete patch.chatId; }
           await api(`/api/channels/${encodeURIComponent(existing.id)}`, { method: 'PATCH', body: patch });
           toast('Channel saved');
         } else {
@@ -1231,9 +1290,12 @@
       <thead><tr><th>name</th><th>schedule</th><th>scope</th><th></th></tr></thead>
       <tbody>${data.map((w) => {
         const names = (w.monitorIds ?? []).map((id) => S.monitors.find((m) => String(m.id) === String(id))?.name ?? id);
+        const sched = (w.kind === 'once')
+          ? `${esc(new Date(w.startAt).toLocaleString())} → ${esc(new Date(w.endAt).toLocaleString())}`
+          : `${esc(DAYS[w.dayOfWeek] ?? '?')} ${esc(w.startHHMM)}–${esc(w.endHHMM)}`;
         return `<tr>
-          <td><b>${esc(w.name)}</b></td>
-          <td class="kv">${esc(DAYS[w.dayOfWeek] ?? '?')} ${esc(w.startHHMM)}–${esc(w.endHHMM)}</td>
+          <td><b>${esc(w.name)}</b> <span class="chip">${esc(w.kind === 'once' ? 'one-off' : 'weekly')}</span></td>
+          <td class="kv">${sched}</td>
           <td class="kv">${names.length ? names.map((n) => `<span class="chip">${esc(truncate(n, 24))}</span>`).join(' ') : 'all monitors'}</td>
           <td><div class="row-actions">
             ${isAdmin() ? `<button class="btn ghost sm" data-e="${esc(w.id)}">${ico('pencil', 13)}</button>
@@ -1255,17 +1317,26 @@
   async function maintenanceModal(existing) {
     if (!isAdmin()) { toast('admin role required', 'error'); return; }
     if (!S.monitors.length) await loadMonitors();
-    const v = existing ?? { name: '', dayOfWeek: 0, startHHMM: '02:00', endHHMM: '04:00', monitorIds: [] };
+    const v = existing ?? { name: '', kind: 'weekly', dayOfWeek: 0, startHHMM: '02:00', endHHMM: '04:00', startAt: '', endAt: '', monitorIds: [] };
     const sel = new Set((v.monitorIds ?? []).map(String));
     const { root, close } = openModal(`
       <div class="modal-head"><h3>${existing ? `Edit window — ${esc(existing.name)}` : 'New maintenance window'}</h3><button class="x-btn" aria-label="Close">${ico('x')}</button></div>
       <form id="mw-form">
         <label for="mw-name">Name</label><input id="mw-name" required maxlength="120" value="${esc(v.name)}" placeholder="Weekly deploys">
+        <label for="mw-kind">Kind</label><select id="mw-kind"><option value="weekly" ${v.kind !== 'once' ? 'selected' : ''}>weekly (recurring)</option><option value="once" ${v.kind === 'once' ? 'selected' : ''}>one-off (exact window)</option></select>
+        <div id="mw-weekly-fields">
         <div class="form-row">
           <div><label for="mw-day">Day of week</label><select id="mw-day">${DAYS.map((d, i) => `<option value="${i}" ${Number(v.dayOfWeek) === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div>
           <div><label for="mw-start">Start (HH:MM)</label><input id="mw-start" type="time" value="${esc(v.startHHMM)}"></div>
         </div>
         <div class="form-row"><div><label for="mw-end">End (HH:MM)</label><input id="mw-end" type="time" value="${esc(v.endHHMM)}"></div></div>
+        </div>
+        <div id="mw-once-fields" style="display:none">
+        <div class="form-row">
+          <div><label for="mw-once-start">Start (local datetime)</label><input id="mw-once-start" type="datetime-local" value="${esc(v.startAt ? new Date(v.startAt).toISOString().slice(0, 16) : '')}"></div>
+          <div><label for="mw-once-end">End (local datetime)</label><input id="mw-once-end" type="datetime-local" value="${esc(v.endAt ? new Date(v.endAt).toISOString().slice(0, 16) : '')}"></div>
+        </div>
+        </div>
         <label>Limit to monitors (none selected = every monitor)</label>
         <div class="checks" id="mw-monitors">
           ${S.monitors.length ? S.monitors.map((m) => `<label><input type="checkbox" value="${esc(m.id)}" ${sel.has(String(m.id)) ? 'checked' : ''}> ${esc(m.name)}</label>`).join('') : '<span class="kv">No monitors exist yet.</span>'}
@@ -1277,17 +1348,32 @@
         </div>
       </form>`);
     const modal = root.querySelector('.modal');
+    const kindSync = () => {
+      const once = modal.querySelector('#mw-kind').value === 'once';
+      modal.querySelector('#mw-weekly-fields').style.display = once ? 'none' : 'block';
+      modal.querySelector('#mw-once-fields').style.display = once ? 'block' : 'none';
+    };
+    modal.querySelector('#mw-kind').addEventListener('change', kindSync);
+    kindSync();
     modal.querySelector('[data-cancel]').addEventListener('click', close);
     modal.querySelector('#mw-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const g = (id) => modal.querySelector(`#${id}`);
+      const kind = g('mw-kind').value;
       const body = {
         name: g('mw-name').value,
-        dayOfWeek: Number(g('mw-day').value),
-        startHHMM: g('mw-start').value,
-        endHHMM: g('mw-end').value,
+        kind,
         monitorIds: [...modal.querySelectorAll('#mw-monitors input:checked')].map((i) => i.value),
       };
+      if (kind === 'once') {
+        const s = g('mw-once-start').value; const en = g('mw-once-end').value;
+        if (s) body.startAt = new Date(s).toISOString();
+        if (en) body.endAt = new Date(en).toISOString();
+      } else {
+        body.dayOfWeek = Number(g('mw-day').value);
+        body.startHHMM = g('mw-start').value;
+        body.endHHMM = g('mw-end').value;
+      }
       const btn = e.target.querySelector('button[type="submit"]');
       btn.disabled = true;
       const errEl = g('mw-err');
@@ -1567,6 +1653,368 @@
         toast('Two-factor disabled');
         close();
         renderSettings();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+  }
+
+  // ═════════════════════════════ BROADCAST (G13) ═══════════════════════════════
+  function paintBroadcast() {
+    const root = document.getElementById('broadcast-root');
+    if (!root) return;
+    const b = S.me?.broadcast;
+    const dismissed = sessionStorage.getItem('um-bc-dismissed');
+    if (!b?.message || dismissed === String(b.at)) { root.innerHTML = ''; return; }
+    root.innerHTML = `<div class="banner ${b.level === 'critical' ? 'error' : b.level === 'warn' ? 'warn' : 'info'}" style="margin:0;border-radius:0;display:flex;gap:10px;align-items:center">
+      <span style="flex:1"><b>${esc(b.level)}:</b> ${esc(b.message)}</span>
+      <button class="btn ghost sm" id="bc-dismiss" aria-label="Dismiss broadcast">Dismiss</button>
+    </div>`;
+    const d = document.getElementById('bc-dismiss');
+    if (d) d.addEventListener('click', () => { sessionStorage.setItem('um-bc-dismissed', String(b.at)); root.innerHTML = ''; });
+  }
+
+  // ═════════════════════════════ PENDING APPROVAL (G2) ═════════════════════════
+  function renderPending() {
+    const approval = S.me?.org?.approval ?? 'pending';
+    const copy = {
+      pending: ['Awaiting platform approval', 'Your organization was created and is queued for approval by the platform administrator. Monitoring unlocks the moment it is approved — this page checks automatically.'],
+      suspended: ['Organization suspended', 'A platform administrator has suspended this organization. Contact the platform operator to restore access.'],
+      rejected: ['Organization not approved', 'This organization was not approved for use of the platform. Contact the platform operator for details.'],
+    }[approval] ?? ['Awaiting platform approval', 'Your organization is queued for review.'];
+    app.innerHTML = `
+    <div class="pending-wrap">
+      <div class="pending-card">
+        <div class="pending-icon">${approval === 'pending' ? '\u23F3' : '\u26A0'}</div>
+        <h2 style="font-size:20px">${esc(copy[0])}</h2>
+        <p class="kv" style="margin:10px 0 0">${esc(copy[1])}</p>
+        <div class="kv" style="margin:14px 0;display:grid;gap:2px">
+          <span>org <b style="color:var(--ink)">${esc(S.me?.org?.name ?? '—')}</b></span>
+          <span>signed in as <b style="color:var(--ink)">${esc(S.me?.user?.email ?? '—')}</b></span>
+          <span>state <b style="color:var(--ink)">${esc(approval)}</b></span>
+        </div>
+        <div class="row-actions" style="justify-content:center">
+          <button class="btn ghost sm" id="pend-refresh">Check again</button>
+          <button class="btn ghost sm" id="pend-logout">Sign out</button>
+        </div>
+        <p class="store-note">status auto-refreshes every 20 seconds</p>
+      </div>
+    </div>`;
+    document.getElementById('pend-refresh').addEventListener('click', recheckPending);
+    document.getElementById('pend-logout').addEventListener('click', doLogout);
+  }
+  async function recheckPending() {
+    try {
+      S.me = await api('/auth/me');
+      const approval = S.me.org?.approval ?? 'pending';
+      toast(approval === 'active' ? 'Organization approved — welcome aboard' : `Status: ${approval}`, approval === 'active' ? 'ok' : 'warn');
+      render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  setInterval(() => { if (S.me && (S.me.org?.approval ?? 'active') !== 'active') recheckPending(); }, 20000);
+
+  // ═════════════════════════════ ONBOARDING (G11) ══════════════════════════════
+  function onbSteps(done) {
+    return `<div class="steps" aria-hidden="true">${[0, 1, 2, 3].map((i) => `<span class="${i <= done ? 'done' : ''}"></span>`).join('')}</div>`;
+  }
+  async function renderOnboarding() {
+    const main = $('#main'); if (!main) { location.hash = '#/monitors'; return; }
+    const step = S.onbStep ?? 0;
+    let monCount = 0;
+    try { monCount = ((await api('/api/monitors')).data ?? []).length; } catch { /* handled by gate */ }
+    if (monCount > 0) { sessionStorage.setItem('um-onboarded', '1'); }
+    main.innerHTML = `
+      <div class="card" style="max-width:680px;margin:0 auto;padding:24px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+          <h2 style="font-size:19px">Welcome to Uptime Monitor</h2>
+          <button class="btn ghost sm" id="onb-skip">Skip setup</button>
+        </div>
+        <p class="kv" style="margin:6px 0 0">Three quick steps: your first monitor, an alert channel, and a public status page. You can do all of this later from the dashboard.</p>
+        ${onbSteps(step)}
+        <div id="onb-body"></div>
+      </div>`;
+    document.getElementById('onb-skip').addEventListener('click', finishOnboarding);
+    const body = document.getElementById('onb-body');
+    if (step === 0) {
+      body.innerHTML = `
+        <h3 style="margin-top:14px">Step 1 — create your first monitor</h3>
+        <label for="ob-name">Monitor name</label><input id="ob-name" placeholder="Payments API" maxlength="120">
+        <label for="ob-url">URL to watch</label><input id="ob-url" placeholder="https://api.example.com/health">
+        <div class="form-row">
+          <div><label for="ob-type">Type</label><select id="ob-type"><option value="http">http</option><option value="keyword">keyword</option><option value="tcp">tcp</option><option value="ssl">ssl</option><option value="dns">dns</option><option value="heartbeat">heartbeat</option></select></div>
+          <div><label for="ob-interval">Interval (seconds)</label><input id="ob-interval" type="number" min="10" max="86400" value="60"></div>
+        </div>
+        <div class="form-error" id="ob-err" role="alert" hidden></div>
+        <div class="form-actions"><button class="btn" id="ob-create">Create monitor</button></div>`;
+      document.getElementById('ob-create').addEventListener('click', async () => {
+        const errEl = document.getElementById('ob-err'); errEl.hidden = true;
+        const type = document.getElementById('ob-type').value;
+        const bodyOut = { name: document.getElementById('ob-name').value, type, intervalSec: document.getElementById('ob-interval').value };
+        if (type === 'http' || type === 'keyword') bodyOut.url = document.getElementById('ob-url').value;
+        else bodyOut.host = document.getElementById('ob-url').value;
+        try {
+          await api('/api/monitors', { method: 'POST', body: bodyOut });
+          toast('Monitor created — first probe within seconds');
+          S.onbStep = 1; renderOnboarding();
+        } catch (e) { errEl.textContent = e.message; errEl.hidden = false; }
+      });
+    } else if (step === 1) {
+      body.innerHTML = `
+        <h3 style="margin-top:14px">Step 2 — where should alerts go?</h3>
+        <label for="ob-chname">Channel name</label><input id="ob-chname" placeholder="On-call email" maxlength="80">
+        <label for="ob-chtype">Type</label><select id="ob-chtype"><option value="email">email</option><option value="webhook">webhook (HMAC-signed)</option><option value="slack">slack</option><option value="discord">discord</option><option value="teams">microsoft teams</option><option value="telegram">telegram</option></select>
+        <label for="ob-chtarget">Target</label><input id="ob-chtarget" placeholder="oncall@company.com or https://hooks... ">
+        <p class="hint">Webhook payloads are JSON with an optional shared secret; slack/discord/teams ride their native incoming-webhook formats.</p>
+        <div class="form-error" id="ob-err" role="alert" hidden></div>
+        <div class="form-actions">
+          <button class="btn ghost" id="ob-skip2">Do this later</button>
+          <button class="btn" id="ob-create2">Create channel</button>
+        </div>`;
+      const mk = async () => {
+        const errEl = document.getElementById('ob-err'); errEl.hidden = true;
+        const t = document.getElementById('ob-chtype').value;
+        const target = document.getElementById('ob-chtarget').value;
+        try {
+          await api('/api/channels', { method: 'POST', body: { name: document.getElementById('ob-chname').value, type: t, target } });
+          toast('Alert channel created');
+          S.onbStep = 2; renderOnboarding();
+        } catch (e) { errEl.textContent = e.message; errEl.hidden = false; }
+      };
+      document.getElementById('ob-create2').addEventListener('click', mk);
+      document.getElementById('ob-skip2').addEventListener('click', () => { S.onbStep = 2; renderOnboarding(); });
+    } else if (step === 2) {
+      body.innerHTML = `
+        <h3 style="margin-top:14px">Step 3 — publish a status page</h3>
+        <label for="ob-spname">Status page name</label><input id="ob-spname" placeholder="Company Status" maxlength="120">
+        <p class="hint">The public URL becomes /status/&lt;your-name&gt; with a live banner, 90-day bars, incident timeline, maintenance and an email subscribe hook.</p>
+        <div class="form-error" id="ob-err" role="alert" hidden></div>
+        <div class="form-actions">
+          <button class="btn ghost" id="ob-skip3">Do this later</button>
+          <button class="btn" id="ob-create3">Publish page</button>
+        </div>`;
+      const mk = async () => {
+        const errEl = document.getElementById('ob-err'); errEl.hidden = true;
+        try {
+          await api('/api/status-pages', { method: 'POST', body: { name: document.getElementById('ob-spname').value } });
+          toast('Status page published');
+          S.onbStep = 3; renderOnboarding();
+        } catch (e) { errEl.textContent = e.message; errEl.hidden = false; }
+      };
+      document.getElementById('ob-create3').addEventListener('click', mk);
+      document.getElementById('ob-skip3').addEventListener('click', () => { S.onbStep = 3; renderOnboarding(); });
+    } else {
+      body.innerHTML = `
+        <div class="banner info" style="margin-top:14px">Setup complete — your organization is ready. The probe engine is already cycling.</div>
+        <div class="row-actions" style="justify-content:flex-end">
+          <button class="btn" id="ob-done">Open dashboard</button>
+        </div>`;
+      document.getElementById('ob-done').addEventListener('click', finishOnboarding);
+    }
+  }
+  async function finishOnboarding() {
+    try { await api('/api/org', { method: 'PATCH', body: { onboarded: true } }); } catch { /* best effort */ }
+    sessionStorage.setItem('um-onboarded', '1');
+    S.me = await api('/auth/me').catch(() => S.me);
+    S.onbStep = 0;
+    location.hash = '#/monitors';
+    render();
+  }
+
+  // ═════════════════════════════ TEAM (G7) ═════════════════════════════════════
+  async function renderTeam() {
+    const main = $('#main');
+    main.innerHTML = `
+      <div class="page-head">
+        <div><h2>Team</h2><div class="sub">owner, admins and viewers of ${esc(S.me?.org?.name ?? 'your organization')}</div></div>
+        <button class="btn" id="tm-invite">${ico('plus', 14)} Invite teammate</button>
+      </div>
+      <div id="tm-body">${skeleton(2)}</div>`;
+    document.getElementById('tm-invite').addEventListener('click', teamInviteModal);
+    await paintTeam();
+  }
+  async function paintTeam() {
+    const body = $('#tm-body'); if (!body) return;
+    let data = [];
+    try { data = (await api('/api/team')).data ?? []; }
+    catch (e) { body.innerHTML = errorBanner(e.message); return; }
+    body.innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>member</th><th>role</th><th>2FA</th><th>last login</th><th></th></tr></thead>
+      <tbody>${data.map((u) => `<tr>
+        <td><b>${esc(u.email)}</b><div class="kv">${esc(u.name || '—')}${String(u.id) === String(S.me?.user?.id) ? ' · you' : ''}</div></td>
+        <td><span class="chip ${u.role === 'owner' ? 'green' : ''}">${esc(u.role)}</span></td>
+        <td class="kv">${u.totpEnabled ? 'enabled' : '—'}</td>
+        <td class="kv">${esc(fmtAgo(u.lastLoginAt))}</td>
+        <td><div class="row-actions">
+          ${u.role !== 'owner' && String(u.id) !== String(S.me?.user?.id) ? `
+            <select data-role="${esc(u.id)}" aria-label="Change role" style="max-width:120px">
+              <option value="viewer" ${u.role === 'viewer' ? 'selected' : ''}>viewer</option>
+              <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>admin</option>
+            </select>
+            <button class="btn ghost sm" data-remove="${esc(u.id)}">Remove</button>` : ''}
+        </div></td>
+      </tr>`).join('')}</tbody></table></div>
+      <p class="section-note">Invited members can sign in immediately; their access is governed by this organization's approval state.</p>`;
+    body.querySelectorAll('[data-role]').forEach((sel) => sel.addEventListener('change', async () => {
+      try { await api(`/api/team/${encodeURIComponent(sel.dataset.role)}`, { method: 'PATCH', body: { role: sel.value } }); toast('Role updated'); }
+      catch (e) { toast(e.message, 'error'); paintTeam(); }
+    }));
+    body.querySelectorAll('[data-remove]').forEach((b) => b.addEventListener('click', async () => {
+      const u = data.find((x) => String(x.id) === b.dataset.remove);
+      const ok = await confirmDialog({ title: `Remove ${u.email}?`, body: 'Their sessions are revoked immediately and they lose access.', okLabel: 'Remove', danger: true });
+      if (!ok) return;
+      try { await api(`/api/team/${encodeURIComponent(b.dataset.remove)}`, { method: 'DELETE' }); toast('Member removed'); paintTeam(); }
+      catch (e) { toast(e.message, 'error'); }
+    }));
+  }
+  function teamInviteModal() {
+    const { root, close } = openModal(`
+      <div class="modal-head"><h3>Invite teammate</h3><button class="x-btn" aria-label="Close">${ico('x')}</button></div>
+      <form id="ti-form">
+        <label for="ti-email">Email</label><input id="ti-email" type="email" required placeholder="teammate@company.com">
+        <label for="ti-name">Name (optional)</label><input id="ti-name" maxlength="120">
+        <label for="ti-pass">Temporary password (min 8 chars)</label><input id="ti-pass" type="text" required minlength="8" placeholder="they can change it after signing in">
+        <label for="ti-role">Role</label><select id="ti-role"><option value="viewer">viewer — read-only</option><option value="admin">admin — can manage monitors, channels, incidents</option></select>
+        <div class="form-error" id="ti-err" role="alert" hidden></div>
+        <div class="form-actions"><button type="button" class="btn ghost" data-cancel>Cancel</button><button type="submit" class="btn">Add member</button></div>
+      </form>`);
+    const modal = root.querySelector('.modal');
+    modal.querySelector('[data-cancel]').addEventListener('click', close);
+    modal.querySelector('#ti-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = modal.querySelector('#ti-err'); errEl.hidden = true;
+      try {
+        await api('/api/team', { method: 'POST', body: { email: modal.querySelector('#ti-email').value, name: modal.querySelector('#ti-name').value, password: modal.querySelector('#ti-pass').value, role: modal.querySelector('#ti-role').value } });
+        toast('Teammate added — share the temporary password securely');
+        close(); paintTeam();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+  }
+
+  // ═════════════════════════════ BILLING (G3) ══════════════════════════════════
+  async function renderBilling() {
+    const main = $('#main');
+    main.innerHTML = `
+      <div class="page-head">
+        <div><h2>Billing and plans</h2><div class="sub">subscription, secure checkout and invoice records</div></div>
+        <button class="btn ghost sm" id="bl-refresh">${ico('refresh', 14)}</button>
+      </div>
+      <div id="bl-body">${skeleton(2)}</div>`;
+    document.getElementById('bl-refresh').addEventListener('click', renderBilling);
+    const body = $('#bl-body');
+    let d;
+    try { d = await api('/api/billing'); }
+    catch (e) { body.innerHTML = errorBanner(e.message); return; }
+    const sub = d.subscription;
+    const plans = d.plans ?? [];
+    body.innerHTML = `
+      <div class="card">
+        <h3>Current subscription</h3>
+        ${sub ? `<div class="billing-current">
+          <div><div class="kv">plan</div><div class="uptime-big" style="font-size:20px">${esc(sub.planName ?? sub.planId)}</div></div>
+          <div><div class="kv">status</div><div><span class="chip ${sub.status === 'active' ? 'green' : sub.status === 'past_due' ? 'amber' : ''}">${esc(sub.status)}</span></div></div>
+          <div><div class="kv">period ends</div><div><b style="color:var(--ink)">${esc(String(sub.periodEnd ?? '—').slice(0, 10))}</b></div></div>
+          <div><div class="kv">auto-renew</div><div><b style="color:var(--ink)">${sub.autoRenew === false ? 'off' : 'on'}</b></div></div>
+          ${sub.status === 'active' && sub.autoRenew !== false ? `<div style="flex:1"></div><button class="btn ghost sm" id="bl-cancel">Cancel renewal</button>` : ''}
+        </div>` : '<p class="kv">No subscription yet — you are on the free legacy tier with no limits. Choose a plan below to support the platform and unlock higher limits.</p>'}
+        ${!d.billingConfigured ? '<div class="banner warn" style="margin-top:12px">Checkout is not configured on this deployment (missing gateway keys in env) — plans can still be viewed and the free tier activated.</div>' : ''}
+      </div>
+      <div class="grid" style="margin-top:14px">${plans.map((p) => {
+        const current = sub && sub.planId === p.id && sub.status === 'active';
+        return `<div class="card price-card ${current ? 'featured' : ''}">
+          <div style="display:flex;justify-content:space-between;align-items:center"><h3>${esc(p.name)}</h3>${current ? '<span class="chip green">current</span>' : ''}</div>
+          <div class="price">${Number(p.priceMonthly) === 0 ? 'Free' : `$${Number(p.priceMonthly)}`}<small>${Number(p.priceMonthly) === 0 ? '' : ' / month'}</small></div>
+          <p class="kv" style="margin:0">${esc(p.maxMonitors)} monitors · ${esc(p.minIntervalSec)}s interval</p>
+          <ul>${(p.features ?? []).map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+          ${current ? '' : `<button class="btn ${Number(p.priceMonthly) === 0 ? 'ghost' : ''}" data-plan="${esc(p.id)}" style="margin-top:14px">${Number(p.priceMonthly) === 0 ? 'Activate free tier' : 'Choose plan'}</button>`}
+        </div>`;
+      }).join('')}</div>
+      <div class="card invoices" style="margin-top:14px">
+        <h3>Invoices and receipts</h3>
+        ${(d.invoices ?? []).length ? `<div class="table-wrap"><table>
+          <thead><tr><th>number</th><th>plan</th><th>amount</th><th>status</th><th>created</th><th>period</th></tr></thead>
+          <tbody>${d.invoices.map((i) => `<tr>
+            <td class="n">#${esc(i.number)}</td>
+            <td>${esc(i.planName ?? '')}</td>
+            <td class="kv">${esc(i.amount ?? 0)} ${esc(i.currency ?? 'USD')}</td>
+            <td><span class="chip ${i.status === 'paid' ? 'green' : i.status === 'due' ? 'amber' : 'red'}">${esc(i.status)}</span></td>
+            <td class="kv">${esc(fmtAgo(i.createdAt))}</td>
+            <td class="kv">${esc(String(i.periodStart ?? '').slice(0, 10))} → ${esc(String(i.periodEnd ?? '').slice(0, 10))}</td>
+          </tr>`).join('')}</tbody></table></div>` : '<p class="kv">No invoices yet.</p>'}
+      </div>`;
+    body.querySelectorAll('[data-plan]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const r = await api('/api/billing/checkout', { method: 'POST', body: { planId: b.dataset.plan } });
+        if (r.activated) {
+          toast('Free tier activated');
+          renderBilling();
+          return;
+        }
+        if (r.link) {
+          toast('Opening secure checkout…');
+          window.location.href = r.link;
+          return;
+        }
+        throw new Error('gateway returned no checkout link');
+      } catch (e) { toast(e.message, 'error'); b.disabled = false; }
+    }));
+    const cancelBtn = document.getElementById('bl-cancel');
+    if (cancelBtn) cancelBtn.addEventListener('click', async () => {
+      const ok = await confirmDialog({ title: 'Cancel auto-renewal?', body: 'Service continues until the end of the paid period; the subscription then expires.', okLabel: 'Cancel renewal', danger: true });
+      if (!ok) return;
+      try { await api('/api/billing/cancel', { method: 'POST' }); toast('Auto-renewal cancelled'); renderBilling(); }
+      catch (e) { toast(e.message, 'error'); }
+    });
+  }
+
+  // ═══════════════ INCIDENT UPDATES + POST-MORTEMS (G4) ════════════════════════
+  function incidentActionsHtml(inc) {
+    if (!isAdmin()) return '';
+    return `<div class="row-actions" style="margin-top:8px">
+      ${inc.status !== 'resolved' ? `<button class="btn ghost sm" data-ack="${esc(inc.id)}" ${inc.status === 'acknowledged' ? 'disabled' : ''}>${ico('check', 13)} ${inc.status === 'acknowledged' ? 'Acknowledged' : 'Acknowledge'}</button>
+      <button class="btn ghost sm" data-upd="${esc(inc.id)}">${ico('pencil', 13)} Post update</button>` : ''}
+      <button class="btn ghost sm" data-pm="${esc(inc.id)}">${ico('list', 13)} ${inc.postMortem ? 'Edit post-mortem' : 'Post-mortem'}</button>
+    </div>`;
+  }
+  function incidentUpdateModal(inc) {
+    const { root, close } = openModal(`
+      <div class="modal-head"><h3>Incident update — ${esc(inc.monitorName ?? '')}</h3><button class="x-btn" aria-label="Close">${ico('x')}</button></div>
+      <form id="iu-form">
+        <label for="iu-status">Status</label><select id="iu-status">${['investigating', 'identified', 'monitoring', 'resolved'].map((s) => `<option value="${s}" ${inc.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select>
+        <label for="iu-body">Update body (shown on the public status page timeline)</label><textarea id="iu-body" required maxlength="2000" placeholder="We identified a bad deploy and are rolling back."></textarea>
+        <div class="form-error" id="iu-err" role="alert" hidden></div>
+        <div class="form-actions"><button type="button" class="btn ghost" data-cancel>Cancel</button><button type="submit" class="btn">Post update</button></div>
+      </form>`);
+    const modal = root.querySelector('.modal');
+    modal.querySelector('[data-cancel]').addEventListener('click', close);
+    modal.querySelector('#iu-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = modal.querySelector('#iu-err'); errEl.hidden = true;
+      try {
+        await api(`/api/incidents/${encodeURIComponent(inc.id)}/updates`, { method: 'POST', body: { status: modal.querySelector('#iu-status').value, body: modal.querySelector('#iu-body').value } });
+        toast('Update posted — status pages refresh live');
+        close(); render();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+  }
+  function postMortemModal(inc) {
+    const pm = inc.postMortem ?? { rootCause: '', remediation: '', summary: '' };
+    const { root, close } = openModal(`
+      <div class="modal-head"><h3>Post-mortem — ${esc(inc.monitorName ?? '')}</h3><button class="x-btn" aria-label="Close">${ico('x')}</button></div>
+      <form id="pm-form">
+        <label for="pm-summary">Summary (one line)</label><input id="pm-summary" maxlength="300" value="${esc(pm.summary)}" placeholder="Bad deploy caused 4 minutes of 5xx from the payments API">
+        <label for="pm-cause">Root cause</label><textarea id="pm-cause" required maxlength="4000" placeholder="What actually happened, honestly.">${esc(pm.rootCause)}</textarea>
+        <label for="pm-rem">Remediation</label><textarea id="pm-rem" maxlength="4000" placeholder="What changed so this does not happen again.">${esc(pm.remediation)}</textarea>
+        <div class="form-error" id="pm-err" role="alert" hidden></div>
+        <div class="form-actions"><button type="button" class="btn ghost" data-cancel>Cancel</button><button type="submit" class="btn">Save post-mortem</button></div>
+      </form>`, { wide: true });
+    const modal = root.querySelector('.modal');
+    modal.querySelector('[data-cancel]').addEventListener('click', close);
+    modal.querySelector('#pm-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = modal.querySelector('#pm-err'); errEl.hidden = true;
+      try {
+        await api(`/api/incidents/${encodeURIComponent(inc.id)}/postmortem`, { method: 'PATCH', body: { summary: modal.querySelector('#pm-summary').value, rootCause: modal.querySelector('#pm-cause').value, remediation: modal.querySelector('#pm-rem').value } });
+        toast('Post-mortem saved');
+        close(); render();
       } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
     });
   }
