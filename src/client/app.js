@@ -1497,6 +1497,7 @@
     });
     const tfaBtn = $('#tfa-setup'); if (tfaBtn) tfaBtn.addEventListener('click', twoFaSetupModal);
     const tfaDis = $('#tfa-disable'); if (tfaDis) tfaDis.addEventListener('click', twoFaDisableModal);
+    const keyNew = $('#key-new'); if (keyNew) keyNew.addEventListener('click', keyModal);
     paintSessions();
     if (isAdmin()) { paintKeys(); paintDeliveries(); }
   }
