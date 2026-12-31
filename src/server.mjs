@@ -53,6 +53,11 @@ const STATUS_JS = readAsset('status.js');
 const KIOSK_JS = readAsset('kiosk.js');
 const MKT_JS = readAsset('marketing.js');
 const ADMIN_JS = readAsset('admin.js');
+// Content-hash asset version: every deploy yields fresh asset URLs (?v=…), so
+// edge/browser caches can never serve a stale client against a new server.
+const ASSET_V = crypto.createHash('sha256')
+  .update(APP_CSS + APP_JS + STATUS_JS + KIOSK_JS + MKT_JS + ADMIN_JS)
+  .digest('base64url').slice(0, 12);
 const ui = await import('./ui.mjs');
 
 // ── services ──────────────────────────────────────────────────────────────────
@@ -341,12 +346,13 @@ const server = http.createServer(async (req, res) => {
   const ip = (req.headers['x-forwarded-for'] ?? '').split(',')[0].trim() || req.socket.remoteAddress || '';
   try {
     // ── static assets ──
-    if (p === '/assets/app.css') return res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-cache' }).end(APP_CSS);
-    if (p === '/assets/app.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(APP_JS);
-    if (p === '/assets/status.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(STATUS_JS);
-    if (p === '/assets/kiosk.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(KIOSK_JS);
-    if (p === '/assets/marketing.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(MKT_JS);
-    if (p === '/assets/admin.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(ADMIN_JS);
+    const assetHeaders = { 'cache-control': 'public, max-age=86400, immutable' };
+    if (p === '/assets/app.css') return res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', ...assetHeaders }).end(APP_CSS);
+    if (p === '/assets/app.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', ...assetHeaders }).end(APP_JS);
+    if (p === '/assets/status.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', ...assetHeaders }).end(STATUS_JS);
+    if (p === '/assets/kiosk.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', ...assetHeaders }).end(KIOSK_JS);
+    if (p === '/assets/marketing.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', ...assetHeaders }).end(MKT_JS);
+    if (p === '/assets/admin.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', ...assetHeaders }).end(ADMIN_JS);
 
     // ── public, no-auth endpoints ──
     if (p === '/healthz') {
@@ -389,7 +395,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { overall, services, at: new Date().toISOString() });
     }
     if (p === '/billing/webhook' && req.method === 'POST') return await handleBillingWebhook(req, res);
-    if (p === '/billing/return' && req.method === 'GET') return html(res, 200, ui.billingReturnHtml(APP_CSS, MKT_JS));
+    if (p === '/billing/return' && req.method === 'GET') return html(res, 200, ui.billingReturnHtml(APP_CSS, MKT_JS, ASSET_V));
 
     // ── platform admin surface (separate auth area: /admin pages + /api/admin) ──
     if (p === '/admin' || p.startsWith('/admin/') || p.startsWith('/api/admin/')) return await handleAdminSurface(req, res, url, ip);
@@ -421,10 +427,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ── HTML surfaces ──
-    if (p === '/' || p === '/index.html') return html(res, 200, ui.marketingHtml(APP_CSS, MKT_JS));
-    if (p === '/app' || p === '/app/' || p === '/index.html') return html(res, 200, ui.appHtml(APP_CSS, APP_JS));
-    if (p === '/kiosk') return html(res, 200, ui.kioskHtml(APP_CSS, KIOSK_JS));
-    return html(res, 404, ui.notFoundHtml(APP_CSS));
+    if (p === '/' || p === '/index.html') return html(res, 200, ui.marketingHtml(APP_CSS, MKT_JS, ASSET_V));
+    if (p === '/app' || p === '/app/' || p === '/index.html') return html(res, 200, ui.appHtml(APP_CSS, APP_JS, ASSET_V));
+    if (p === '/kiosk') return html(res, 200, ui.kioskHtml(APP_CSS, KIOSK_JS, ASSET_V));
+    return html(res, 404, ui.notFoundHtml(APP_CSS, ASSET_V));
   } catch (e) {
     const status = e?.status ?? 500;
     const code = e?.code ?? 'SERVER';
@@ -1288,7 +1294,7 @@ async function statusPagePayload(slug, orgIdFilter = null) {
 async function handleStatusPage(req, res, url) {
   const rest = url.pathname.slice('/status/'.length);
   const [slug, sub] = rest.split('/');
-  if (!slug) return html(res, 404, ui.notFoundHtml(APP_CSS));
+  if (!slug) return html(res, 404, ui.notFoundHtml(APP_CSS, ASSET_V));
   if (sub === 'api' && req.method === 'GET') {
     const payload = await statusPagePayload(decodeURIComponent(slug));
     if (!payload) return err(res, 404, 'NOT_FOUND', 'status page not found');
@@ -1324,8 +1330,8 @@ async function handleStatusPage(req, res, url) {
   }
   if (!sub && req.method === 'GET') {
     const payload = await statusPagePayload(decodeURIComponent(slug));
-    if (!payload) return html(res, 404, ui.notFoundHtml(APP_CSS));
-    return html(res, 200, ui.statusPageHtml(APP_CSS, STATUS_JS));
+    if (!payload) return html(res, 404, ui.notFoundHtml(APP_CSS, ASSET_V));
+    return html(res, 200, ui.statusPageHtml(APP_CSS, STATUS_JS, ASSET_V));
   }
   return err(res, 404, 'NOT_FOUND', 'route not found');
 }
@@ -1346,7 +1352,7 @@ async function handleEcho(req, res) {
 async function handleAdminSurface(req, res, url, ip) {
   const p = url.pathname;
   if (p === '/admin' || p === '/admin/' || p === '/admin/login') {
-    return html(res, 200, ui.adminHtml(APP_CSS, ADMIN_JS, ADMIN_CONFIGURED));
+    return html(res, 200, ui.adminHtml(APP_CSS, ADMIN_JS, ADMIN_CONFIGURED, ASSET_V));
   }
   if (p === '/admin/session' && req.method === 'POST') {
     if (!ADMIN_CONFIGURED) return err(res, 503, 'ADMIN_NOT_CONFIGURED', 'ADMIN_EMAIL / ADMIN_PASSWORD env not set on this deployment');

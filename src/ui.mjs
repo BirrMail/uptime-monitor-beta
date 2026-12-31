@@ -8,63 +8,69 @@ const THEME_BOOT = `(function(){try{var t=localStorage.getItem('um-theme');docum
 
 const FAVICON = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23166534'/%3E%3Cpath d='M3 8.5l3 3 7-7' stroke='%23fff' stroke-width='2' fill='none'/%3E%3C/svg%3E`;
 
-function head({ title, description = 'Enterprise uptime monitoring: probes, incidents, SLA, status pages.', extra = '' }) {
+// Asset cache-busting: shells append ?v=<content-hash> (ASSET_V from the
+// server) so edge and browser caches can never pair a stale client with a
+// fresh server after a deploy.
+function av(v) { return v ? `?v=${encodeURIComponent(String(v))}` : ''; }
+
+function head({ title, description = 'Enterprise uptime monitoring: probes, incidents, SLA, status pages.', extra = '', v = '' }) {
+  const VER = av(v);
   return `<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
 <meta name="description" content="${description}">
-<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/app.css${av(v)}">
 <script>${THEME_BOOT}</script>
 <link rel="icon" href="${FAVICON}">${extra}`;
 }
 
-export function appHtml(css, js) {
+export function appHtml(css, js, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Uptime Monitor — Dashboard' })}
+${head({ title: 'Uptime Monitor — Dashboard', v })}
 </head>
 <body>
 <div id="app" aria-live="polite"></div>
 <div id="toasts" class="toasts" aria-live="assertive"></div>
 <div id="overlay-root"></div>
-<script src="/assets/app.js" defer></script>
+<script src="/assets/app.js${av(v)}" defer></script>
 </body>
 </html>`;
 }
 
-export function statusPageHtml(css, js) {
+export function statusPageHtml(css, js, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Status — Uptime Monitor' })}
+${head({ title: 'Status — Uptime Monitor', v })}
 </head>
 <body class="public-page">
 <div id="status-root"></div>
-<script src="/assets/status.js" defer></script>
+<script src="/assets/status.js${av(v)}" defer></script>
 </body>
 </html>`;
 }
 
-export function kioskHtml(css, js) {
+export function kioskHtml(css, js, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Kiosk — Uptime Monitor' })}
+${head({ title: 'Kiosk — Uptime Monitor', v })}
 </head>
 <body class="kiosk-page">
 <div id="kiosk-root"></div>
-<script src="/assets/kiosk.js" defer></script>
+<script src="/assets/kiosk.js${av(v)}" defer></script>
 </body>
 </html>`;
 }
 
 // ── public marketing site (G10) ───────────────────────────────────────────────
-export function marketingHtml(css, js) {
+export function marketingHtml(css, js, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', description: 'Monitor HTTP, keyword, TCP, SSL, DNS and heartbeat checks. Incidents with updates and post-mortems, 90-day status pages, SLA reports, alerting everywhere, team workflows and transparent pricing.' })}
+${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', description: 'Monitor HTTP, keyword, TCP, SSL, DNS and heartbeat checks. Incidents with updates and post-mortems, 90-day status pages, SLA reports, alerting everywhere, team workflows and transparent pricing.', v })}
 </head>
 <body class="public-page mk-page">
 <header class="mk-header">
@@ -178,31 +184,31 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
   </div>
   <div class="mk-foot-base">Uptime Monitor — enterprise beta · version served by the zero-dependency engine</div>
 </footer>
-<script src="/assets/marketing.js" defer></script>
+<script src="/assets/marketing.js${av(v)}" defer></script>
 </body>
 </html>`;
 }
 
 // ── platform admin console (G1) ───────────────────────────────────────────────
-export function adminHtml(css, js, configured = true) {
+export function adminHtml(css, js, configured = true, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Platform Admin — Uptime Monitor', description: 'Separate platform administration area.' })}
+${head({ title: 'Platform Admin — Uptime Monitor', description: 'Separate platform administration area.', v })}
 </head>
 <body class="public-page admin-page">
 <div id="admin-root" data-configured="${configured ? '1' : '0'}"></div>
-<script src="/assets/admin.js" defer></script>
+<script src="/assets/admin.js${av(v)}" defer></script>
 </body>
 </html>`;
 }
 
 // ── billing checkout return page (G3) ────────────────────────────────────────
-export function billingReturnHtml(css, js) {
+export function billingReturnHtml(css, js, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Payment received — Uptime Monitor' })}
+${head({ title: 'Payment received — Uptime Monitor', v })}
 </head>
 <body class="public-page">
 <main class="auth-wrap">
@@ -214,16 +220,16 @@ ${head({ title: 'Payment received — Uptime Monitor' })}
     <div class="form-actions"><a class="btn ghost" href="/app#/billing">Go to billing</a></div>
   </div>
 </main>
-<script src="/assets/marketing.js" defer></script>
+<script src="/assets/marketing.js${av(v)}" defer></script>
 </body>
 </html>`;
 }
 
-export function notFoundHtml(css) {
+export function notFoundHtml(css, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Not found — Uptime Monitor' })}
+${head({ title: 'Not found — Uptime Monitor', v })}
 </head>
 <body class="public-page">
 <main class="nf">
