@@ -1,0 +1,14 @@
+{
+  "name": "coslayer",
+  "version": "1.7.1",
+  "description": "COSLayer vendored copy 1.7.1 (metered mode + caller-id parity) — BismiLLAH.",
+  "type": "module",
+  "main": "./coslayer.mjs",
+  "module": "./coslayer.mjs",
+  "exports": {
+    ".": "./coslayer.mjs",
+    "./coslayer.mjs": "./coslayer.mjs",
+    "./seed-helper.mjs": "./seed-helper.mjs"
+  },
+  "engines": { "node": ">=18" }
+}

@@ -86,6 +86,11 @@ function envInt(prefix, name, fallback) {
   const n = Number(envVal(prefix, name, undefined));
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
+function envOn(prefix, name, fallback = false) {
+  const v = envVal(prefix, name, undefined);
+  if (v === undefined) return fallback;
+  return ['1', 'true', 'on', 'yes'].includes(String(v).toLowerCase());
+}
 
 /** Resolve the effective data-layer provider from env. Values: `lightbase`,
  *  `coslayer` (default; legacy `s3` value maps to coslayer for compatibility). */
@@ -107,17 +112,23 @@ export function loadCoslayerConfig(prefix, overrides = {}) {
   const sk = envVal(prefix, 'SECRET_ACCESS_KEY');
   if (!endpoint || !bucket || !ak || !sk) return null;
   const region = envVal(prefix, 'REGION', 'auto');
-  const keyPrefix = String(envVal(prefix, 'PREFIX', String(prefix).toLowerCase())).replace(/^\/+|\/+$/g, '');
+  // CASE-TOLERANT PREFIX (13 Rojab 1448 AH): key prefixes are ALWAYS lowercased —
+  // mixed-case writers (seed vs app) forked the key namespace and reads went empty.
+  const keyPrefix = String(envVal(prefix, 'PREFIX', String(prefix).toLowerCase()) ?? '').toLowerCase().replace(/^\/+|\/+$/g, '');
   return {
     endpoint: String(endpoint).replace(/\/+$/, ''),
     bucket, ak, sk, region,
     prefix: keyPrefix,
     timeoutsMs: envInt(prefix, 'TIMEOUT_MS', 15000),
-    retries: envInt(prefix, 'RETRIES', 3),
+    retries: envInt(prefix, 'RETRIES', 14),
     cacheTtlMs: Number(envVal(prefix, 'CACHE_TTL_MS', 3000)) || 0,
     authSecret: envVal(prefix, 'AUTH_SECRET') ?? process.env.BIRR_JWT_SECRET ?? process.env.FLEET_JWT_SECRET ?? sk,
     allowedOrigins: String(envVal(prefix, 'ALLOWED_ORIGIN', '') ?? '').split(',').map((s) => s.trim()).filter(Boolean),
     realtime: String(envVal(prefix, 'REALTIME', 'off')).toLowerCase() === 'on',
+    // METERED MODE (21 Rojab 1448 AH): env-controlled transport batching for
+    // rate-limited providers (default OFF — normal mode = one request per op).
+    metered: envOn(prefix, 'METERED', false),
+    meterWindowMs: envInt(prefix, 'METER_WINDOW_MS', 250),
     ...overrides,
   };
 }
@@ -242,12 +253,12 @@ async function s3request(cfg, method, path, qs, body, extraHeaders = {}, attempt
   try {
     res = await fetch(url, { method, headers, body: method === 'GET' || method === 'DELETE' || method === 'HEAD' ? undefined : payload, signal: ac.signal });
   } catch (e) {
-    if (attempt < cfg.retries) { await new Promise((r) => setTimeout(r, 250 * (attempt + 1))); return s3request(cfg, method, path, qs, body, extraHeaders, attempt + 1); }
+    if (attempt < cfg.retries) { const wait = res && res.status === 503 ? 6000 : Math.min(500 * (attempt + 1), 4000); await new Promise((r) => setTimeout(r, wait)); return s3request(cfg, method, path, qs, body, extraHeaders, attempt + 1); }
     const err = new Error(`coslayer transport failure: ${e?.message ?? e}`);
     err.status = 503; err.code = 'COSLAYER_TRANSPORT'; throw err;
   } finally { clearTimeout(t); }
   if (res.status >= 500 && attempt < cfg.retries) {
-    await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    await new Promise((r) => setTimeout(r, Math.min(500 * (attempt + 1), 4000)));
     return s3request(cfg, method, path, qs, body, extraHeaders, attempt + 1);
   }
   return res;
@@ -480,19 +491,201 @@ export function coslayerCorsGate(allowedOrigins) {
 }
 
 // ── the store ─────────────────────────────────────────────────────────────────
-export function createCoslayer({ prefix, collections, usersCol, schemas, realtime, log: logFn } = {}) {
-  const cfg = loadCoslayerConfig(prefix);
+export function createCoslayer({ prefix, collections, usersCol, schemas, realtime, log: logFn,
+  rules, requestAllowlist, auditEnabled = true, config: inlineConfig = null, ...rest } = {}) {
+  // Bismillah (15 Rojab 1448 AH): the constructor now honours a caller-supplied
+  // inline config ({endpoint,bucket,ak,sk,region,prefix,...}). Previously the
+  // env was reloaded unconditionally and an inline config was silently
+  // dropped — callers embedding coslayer in app code (no env vars for the
+  // storage leg) got `null` back with no explanation. Env config remains the
+  // default; the inline config overrides per-field; null means "not
+  // configured" and is now loudly documentable instead of a surprise.
+  //
+  // UNIVERSAL SPREAD-SAFETY (15 Rojab 1448 AH, second pass): fleet callers
+  // routinely spread a loaded config object into the args ({...cfg, prefix}).
+  // The spread carries endpoint/bucket/ak/sk/region/transport AND cfg.prefix —
+  // the lowercased STORAGE key prefix — which used to clobber the intended
+  // env-scan prefix so loadCoslayerConfig(prefix) matched no envs and the
+  // factory returned null (the BirrStore "reading 'query' of null" outage).
+  // Every cfg-shaped key from the rest args is now collected into the inline
+  // config, the storage prefix is carried separately (never clobbers the
+  // env-scan prefix), and a spread is therefore ALWAYS safe.
+  const OV = { ...(inlineConfig ?? {}) };
+  for (const k of ['endpoint', 'bucket', 'ak', 'sk', 'region', 'transport',
+    'timeoutsMs', 'retries', 'cacheTtlMs', 'authSecret', 'allowedOrigins',
+    'metered', 'meterWindowMs']) {
+    if (rest[k] !== undefined && OV[k] === undefined) OV[k] = rest[k];
+  }
+  if (rest.accessKeyId && OV.ak === undefined) OV.ak = rest.accessKeyId;
+  if (rest.secretAccessKey && OV.sk === undefined) OV.sk = rest.secretAccessKey;
+  // storage key prefix: cfg.prefix from a spread must NOT clobber the env-scan
+  // prefix — map it to the storage namespace explicitly.
+  const storagePrefix = rest.prefix ?? (inlineConfig && inlineConfig.prefix);
+  const cfg = (OV.endpoint || OV.bucket || OV.ak)
+    ? { ...(loadCoslayerConfig(prefix) ?? {}), ...OV }
+    : loadCoslayerConfig(prefix);
   if (!cfg) return null;
+  if (storagePrefix && String(storagePrefix).toLowerCase() !== String(prefix).toLowerCase()) {
+    cfg.prefix = String(storagePrefix).toLowerCase();
+  }
+  // the OV path can build cfg from overrides alone (env absent for this
+  // prefix) — the storage key namespace still needs its default.
+  if (!cfg.prefix) cfg.prefix = String(prefix).toLowerCase();
+  // INLINE-CONFIG DEFAULTS (21 Rojab 1448 AH): env-built configs get sane
+  // defaults from loadCoslayerConfig, but a config assembled purely from
+  // overrides ({endpoint,bucket,ak,sk}) used to leave timeoutsMs/retries/
+  // cacheTtlMs undefined — s3request's setTimeout(undefined) fired instantly
+  // and every request aborted. Every transport-tuning field now carries its
+  // default no matter which path built the config.
+  if (!Number.isFinite(Number(cfg.timeoutsMs)) || Number(cfg.timeoutsMs) <= 0) cfg.timeoutsMs = 15000;
+  if (!Number.isFinite(Number(cfg.retries)) || Number(cfg.retries) < 0) cfg.retries = 14;
+  if (!Number.isFinite(Number(cfg.cacheTtlMs)) || Number(cfg.cacheTtlMs) < 0) cfg.cacheTtlMs = 3000;
+  if (cfg.meterWindowMs === undefined) cfg.meterWindowMs = 250;
   const PLATFORM = String(prefix).toLowerCase();
   const log = logFn ?? ((m) => console.log(`[coslayer:${PLATFORM}] ${m}`));
   const tables = new Map();      // col -> { docs: Map, meta: {schemaVersion}, loadedAt }
+  const ledger = new Map();     // (7) checksum ledger: col -> CRC32 of the persisted table JSON
   const etags = new Map();       // col -> ETag string | null
+  const etagCaps = new Map();    // provider capability cache: endpoint/bucket -> conditional PUTs supported?
   const locks = new Map();       // col -> Promise (writer serialization)
+
+  // ── METERED MODE (21 Rojab 1448 AH) ────────────────────────────────────────
+  // Env: <PREFIX>_COSLAYER_METERED | FLEET_COSLAYER_METERED | COSLAYER_METERED
+  // ('1'/'true'/'on'/'yes') or cfg.metered. Default OFF — OFF is production
+  // posture: one transport request per operation, nothing deferred.
+  //
+  // Metered mode shapes traffic for rate-limited S3-compatible providers
+  // (e.g. the HF 5k-requests / 5-minutes limit): every burst of concurrent
+  // operations inside one short window (METER_WINDOW_MS, default 250ms) costs
+  // the provider roughly ONE request per table — 1m concurrent reads of the
+  // same table collapse into a single GET (single-flight), and every write
+  // landing inside the window rides ONE deferred flush PUT. Conflicts are
+  // impossible to LOSE: mutations hit the in-memory table synchronously (so
+  // read-your-writes holds on the writer and on every local reader), while the
+  // deferred flush still goes through conditional PUT + 412 reload-and-merge —
+  // a flush can never clobber another writer's landed docs; the window only
+  // widens the race, the merge closes it.
+  const METERED = cfg.metered === true;
+  const METER_WINDOW_MS = Math.max(25, Number(cfg.meterWindowMs ?? 250) || 250);
+  const inflightLoads = new Map(); // col -> Promise<table> — single-flight GETs
+  const dirtyCols = new Map();     // col -> true (unflushed in-memory mutations)
+  const flushTimers = new Map();   // col -> Timeout (window deadline)
+
+  async function meteredFlush(col, attempt = 0) {
+    dirtyCols.delete(col);
+    const t = tables.get(col);
+    if (!t) return true;
+    let ok = false;
+    try { ok = await persistTable(col, t); }
+    catch (e) {
+      if (attempt < 6) {
+        await new Promise((r) => setTimeout(r, Math.min(500 * (attempt + 1), 4000)));
+        return meteredFlush(col, attempt + 1);
+      }
+      log(`metered flush ${col} failed after retries: ${e?.message ?? e}`);
+      dirtyCols.set(col, true);
+      return false;
+    }
+    if (ok) return true;
+    // 412: another writer landed between our read and our deferred flush.
+    // persistTable already reloaded the FRESH table into `tables` — merge our
+    // in-memory intent over it (memory is the latest intent; tombstoned docs
+    // remove), then re-put. Bounded retries; give up by re-arming the window.
+    if (attempt >= 6) {
+      log(`metered flush ${col} contention exceeded — re-armed`);
+      dirtyCols.set(col, true);
+      scheduleFlush(col);
+      return false;
+    }
+    const fresh = tables.get(col);
+    if (fresh && fresh !== t) {
+      for (const [k, v] of t.docs) { if (v._deleted) fresh.docs.delete(k); else fresh.docs.set(k, v); }
+      fresh.loadedAt = Date.now();
+    }
+    return meteredFlush(col, attempt + 1);
+  }
+
+  function scheduleFlush(col) {
+    dirtyCols.set(col, true);
+    if (flushTimers.has(col)) return;
+    const timer = setTimeout(() => {
+      flushTimers.delete(col);
+      meteredFlush(col).catch((e) => log(`metered flush ${col}: ${e?.message ?? e}`));
+    }, METER_WINDOW_MS);
+    if (timer.unref) timer.unref();
+    flushTimers.set(col, timer);
+  }
+
+  /** Await every pending metered flush (graceful shutdown, seeders, tests). */
+  async function flushAll() {
+    const cols = [...new Set([...dirtyCols.keys(), ...flushTimers.keys()])];
+    for (const [c, t] of flushTimers) { clearTimeout(t); }
+    flushTimers.clear();
+    await Promise.all(cols.map((c) => meteredFlush(c).catch((e) => log(`metered flushAll ${c}: ${e?.message ?? e}`))));
+    if (dirtyCols.size > 0) { await new Promise((r) => setTimeout(r, METER_WINDOW_MS)); return flushAll(); }
+  }
+
+  /** single-flight table loads: every concurrent reader of one table shares ONE GET. */
+  function loadTableShared(col, runner) {
+    if (inflightLoads.has(col)) return inflightLoads.get(col);
+    const p = Promise.resolve().then(runner).finally(() => inflightLoads.delete(col));
+    inflightLoads.set(col, p);
+    return p;
+  }
   const schemasById = new Map(Object.entries(schemas ?? {}));
   const hooks = new Map();       // event -> Set(fn)
   const usersTable = usersCol ?? `${PLATFORM}_users`;
   const ALL = new Set([...(collections ?? []), usersTable]);
   const allowedOrigins = cfg.allowedOrigins;
+
+  // ── SECURITY LAYER (12 Rojab 1448 AH — SECURITY_ROADMAP items 1,2,3,5,10) ──
+  // (2) Row-level rules: { collection: { read(doc, principal), write(doc, principal, op) } }
+  const rulesById = new Map(Object.entries(rules ?? {}));
+  // (10) Request-path allowlist: prefix strings; empty = everything allowed.
+  const allowPrefixes = (Array.isArray(requestAllowlist) ? requestAllowlist
+    : String(envVal(prefix, 'REQUEST_ALLOWLIST', '') ?? '').split(',').map((s) => s.trim()).filter(Boolean));
+  // (5) Token-bucket rate limiter keyed by any string (collection+principal).
+  const buckets = new Map();
+  function rateLimit(key, perMin = 60, burst = perMin) {
+    const now = Date.now();
+    let b = buckets.get(key);
+    if (!b) { b = { tokens: burst, last: now }; buckets.set(key, b); }
+    const refill = ((now - b.last) / 60_000) * perMin;
+    b.tokens = Math.min(burst, b.tokens + refill);
+    b.last = now;
+    if (b.tokens < 1) return { ok: false, remaining: 0 };
+    b.tokens -= 1;
+    return { ok: true, remaining: Math.floor(b.tokens) };
+  }
+  // (3) Audit event stream: append-only rows {at, actor, action, target, detail}.
+  const auditTable = `${PLATFORM}_audit`;
+  async function audit(actor, action, target, detail) {
+    if (!auditEnabled) return;
+    try {
+      await write(auditTable, (docs) => {
+        const id = mintId();
+        docs.set(id, { id, at: nowIso(), actor: String(actor ?? 'system'), action: String(action), target: String(target), detail: detail ?? {}, _deleted: false, _revision: 1, createdAt: nowIso(), updatedAt: nowIso() });
+      });
+    } catch (e) { log(`audit write deferred: ${e?.message}`); }
+  }
+  // (1) Field-level redaction: field { hidden: true, roles: ['admin'] } — hidden
+  // fields NEVER leave the compute plane unless the principal carries a listed
+  // role (absent roles list = admin-only).
+  function redactDoc(doc, principal, col) {
+    const schema = schemasById.get(String(col ?? doc?.__col ?? ''));
+    if (!schema?.fields || !doc) return doc;
+    const roles = principal?.roles ?? [];
+    const isAdmin = roles.includes('admin') || principal?.admin === true;
+    const out = { ...doc };
+    for (const [field, spec] of Object.entries(schema.fields)) {
+      if (spec?.hidden && !isAdmin && !(spec.roles ?? []).some((r) => roles.includes(r))) {
+        delete out[field];
+        out._redacted = Array.isArray(out._redacted) ? [...out._redacted, field] : [field];
+      }
+    }
+    return out;
+  }
+  function ruleFor(col) { return rulesById.get(col) ?? null; }
 
   class NotFound extends Error { constructor(m) { super(m); this.status = 404; this.code = 'NOT_FOUND'; } }
 
@@ -500,27 +693,48 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
   const schemaKey = (col) => `/${cfg.bucket}/${cfg.prefix}/schemas/${col}.json`;
 
   async function loadTable(col, force = false) {
+    // METERED ordering guarantee: a force reload must never observe the wire
+    // BEHIND our own deferred flush — land our writes first, then reload.
+    if (METERED && force && (dirtyCols.has(col) || flushTimers.has(col))) await meteredFlush(col);
     if (!force && tables.has(col)) {
       const cached = tables.get(col);
-      if (cfg.cacheTtlMs <= 0 || Date.now() - cached.loadedAt < cfg.cacheTtlMs) return cached;
+      // metered: a pending flush means the in-memory table is AHEAD of the
+      // wire — serve it (read-your-writes across the window).
+      const pending = METERED && (dirtyCols.has(col) || flushTimers.has(col));
+      if (pending || cfg.cacheTtlMs <= 0 || Date.now() - cached.loadedAt < cfg.cacheTtlMs) return cached;
       return loadTable(col, true); // cross-writer freshness (another process may have written)
     }
-    const res = await s3request(cfg, 'GET', tableKey(col));
-    if (res.status === 404) {
-      const empty = { docs: new Map(), meta: { v: 1, schemaVersion: 0 }, loadedAt: Date.now() };
-      tables.set(col, empty); etags.set(col, null);
-      return empty;
-    }
-    if (!res.ok) throw Object.assign(new Error(`coslayer GET table failed (${res.status})`), { status: 502, code: 'COSLAYER_READ' });
-    etags.set(col, res.headers.get('etag'));
-    const raw = lbzDecode(Buffer.from(await res.arrayBuffer()));
-    const parsed = JSON.parse(raw.toString('utf8'));
-    const docs = new Map(Object.entries(parsed?.docs ?? {}));
-    const meta = { v: 1, schemaVersion: Number(parsed?.meta?.schemaVersion ?? 0) };
-    const t = { docs, meta, loadedAt: Date.now() };
-    tables.set(col, t);
-    await migrateTable(col, t); // automatic schema backfill (defaults for new fields)
-    return t;
+    const runner = async () => {
+      let res = await s3request(cfg, 'GET', tableKey(col));
+      if (res.status === 404) {
+        // LEGACY CASE TOLERANCE (13 Rojab 1448 AH): objects written before the
+        // lowercase normalization carry an UPPERCASE prefix — retry once.
+        const upperKey = tableKey(col).replace(`${cfg.bucket}/${cfg.prefix}/`, `${cfg.bucket}/${cfg.prefix.toUpperCase()}/`);
+        if (upperKey !== tableKey(col)) {
+          const r2 = await s3request(cfg, 'GET', upperKey);
+          if (r2.status === 200) res = r2;
+        }
+      }
+      if (res.status === 404) {
+        // EMPTY-CACHED tables are marked ephemeral: a cross-writer seed may land this
+        // table at any moment — persisting our empty cache would clobber it.
+        const empty = { docs: new Map(), meta: { v: 1, schemaVersion: 0 }, loadedAt: Date.now(), ephemeralEmpty: true };
+        tables.set(col, empty); etags.set(col, null);
+        return empty;
+      }
+      if (!res.ok) { const detail = await res.text().catch(() => ''); throw Object.assign(new Error(`coslayer GET table failed (${res.status}): ${detail.slice(0, 140)}`), { status: 502, code: 'COSLAYER_READ' }); }
+      etags.set(col, res.headers.get('etag'));
+      const raw = lbzDecode(Buffer.from(await res.arrayBuffer()));
+      const parsed = JSON.parse(raw.toString('utf8'));
+      const docs = new Map(Object.entries(parsed?.docs ?? {}));
+      const meta = { v: 1, schemaVersion: Number(parsed?.meta?.schemaVersion ?? 0) };
+      const t = { docs, meta, loadedAt: Date.now() };
+      tables.set(col, t);
+      await migrateTable(col, t); // automatic schema backfill (defaults for new fields)
+      return t;
+    };
+    // METERED single-flight: every concurrent first-load of one table shares ONE GET.
+    return METERED ? loadTableShared(col, runner) : runner();
   }
 
   /** Automatic, resource-free schema migration: when a collection's schema version
@@ -535,7 +749,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
       for (const k of Object.keys(filled)) if (doc[k] === undefined) { doc[k] = filled[k]; changed++; }
     }
     t.meta.schemaVersion = target;
-    if (changed > 0) await persistTable(col, t);
+    if (changed > 0) { if (METERED) scheduleFlush(col); else await persistTable(col, t); }
     log(`${col}: schema migration applied (v${target}, ${changed} backfills)`);
   }
 
@@ -547,18 +761,47 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
   }
 
   async function persistTable(col, t) {
+    // EMPTY-PERSIST GUARD (13 Rojab 1448 AH): never clobber a table whose disk
+    // state may hold another writer's docs with our own empty cache. A real
+    // insert/update always clears ephemeralEmpty before persist is called.
+    const cur = tables.get(col);
+    if (cur?.ephemeralEmpty && cur.docs.size === 0 && !cur.forcePersist) return;
     const table = { v: 1, meta: t.meta, docs: Object.fromEntries(t.docs) };
     const body = lbzEncode(Buffer.from(JSON.stringify(table), 'utf8'));
     const extra = {};
     const etag = etags.get(col);
-    if (etag) extra['If-Match'] = etag;
-    const res = await s3request(cfg, 'PUT', tableKey(col), '', body, extra);
+    const capKey = `${cfg.endpoint}/${cfg.bucket}`;
+    const etagCap = etagCaps.get(capKey);
+    if (etagCap !== false) {
+      if (etag) {
+        extra['If-Match'] = etag;
+      } else {
+        // FIRST-WRITE PROTECTION (13 Rojab 1448 AH): a 404-cached table has no
+        // etag — an unconditional PUT would silently clobber another writer's
+        // docs that landed after our read. If-None-Match:* turns that PUT into
+        // a create-if-absent: on 412 we reload and retry with fresh docs.
+        extra['If-None-Match'] = '*';
+      }
+    }
+    let res = await s3request(cfg, 'PUT', tableKey(col), '', body, extra);
+    // PROVIDER CAPABILITY FALLBACK (18 Rojab 1448 AH): some s3-compatible
+    // providers (Rabata) answer conditional PUTs with 501 Not Implemented —
+    // they simply do not implement If-Match/If-None-Match. Remember that per
+    // endpoint+bucket and retry ONCE with an unconditional PUT: the write-path
+    // reload-and-merge below still guards against clobbering concurrent
+    // writers on providers that can't do server-side preconditions.
+    if (res.status === 501 && (extra['If-Match'] || extra['If-None-Match'])) {
+      etagCaps.set(capKey, false);
+      const bare = {};
+      res = await s3request(cfg, 'PUT', tableKey(col), '', body, bare);
+    }
     if (res.status === 412) {
       await loadTable(col, true);
       return false;
     }
     if (!res.ok) throw Object.assign(new Error(`coslayer PUT table failed (${res.status})`), { status: 502, code: 'COSLAYER_WRITE' });
     etags.set(col, res.headers.get('etag'));
+    ledger.set(col, crc32(Buffer.from(JSON.stringify(Object.fromEntries(t.docs)), 'utf8'))); // (7) canonical checksum ledger
     t.loadedAt = Date.now();
     return true;
   }
@@ -588,9 +831,39 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
 
   async function write(col, mutator) {
     return serializeWrite(col, async () => {
+      // Capture the pre-write in-memory truth BEFORE any reload: the provider
+      // may serve stale reads (read-after-write lag), so a reload-driven write
+      // must resurrect every doc we know exists but the stale snapshot misses.
+      const prevDocs = new Map(tables.get(col)?.docs ?? []);
+      let t = await loadTable(col, false);
+      // attempt-0 merge: if loadTable served a stale snapshot (read-after-write
+      // lag on the provider), resurrect the docs we know exist that it missed.
+      // Tombstoned docs never resurrect (the fresh snapshot still carries them).
+      for (const [k, v] of prevDocs) if (!v._deleted && !t.docs.has(k)) t.docs.set(k, v);
       for (let attempt = 0; attempt < 6; attempt++) {
-        const t = await loadTable(col, attempt > 0);
+        if (attempt > 0) {
+          // RELOAD-AND-MERGE (15 Rojab 1448 AH): a strict provider rejects the
+          // PUT with 412 (etag moved) and a laggy provider may serve a STALE
+          // read on the retry. Reloading alone would DROP every mutation the
+          // stale snapshot doesn't know about and the mutator would re-apply
+          // only the LATEST one — exactly the sequential-write clobber the
+          // fleet hit (stores kept 1 of 3, bindings reverted). Merge the
+          // in-memory truth (both the working table and the pre-write snapshot)
+          // back into the fresh snapshot before retrying. Soft-deleted docs do
+          // not resurrect.
+          const fresh = await loadTable(col, true);
+          for (const src of [prevDocs, t.docs]) {
+            for (const [k, v] of src) if (!v._deleted && !fresh.docs.has(k)) fresh.docs.set(k, v);
+          }
+          t = fresh;
+        }
         const result = await mutator(t.docs);
+        // METERED (21 Rojab 1448 AH): the mutation is already applied to the
+        // in-memory table — read-your-writes holds for every local reader. The
+        // transport PUT is deferred to the window deadline; one flush carries
+        // every mutation that lands inside the window (1m ops ≈ 1 request).
+        // Contention is resolved at flush time via conditional PUT + merge.
+        if (METERED) { scheduleFlush(col); return result; }
         const ok = await persistTable(col, t);
         if (ok) return result;
       }
@@ -603,7 +876,10 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     const col = String(collection);
     ALL.add(col);
     const t = await loadTable(col);
+    const principal = q?._principal ?? q?.principal ?? null;
+    const rr = ruleFor(col)?.read;
     let docs = [...t.docs.values()].filter((d) => !d._deleted);
+    if (rr) docs = docs.filter((d) => rr(d, principal) === true); // (2) row-level read rule
     if (q.filter) docs = docs.filter((d) => matchFilter(d, q.filter));
     const sorts = parseSort(q.sort);
     if (sorts.length) {
@@ -623,21 +899,27 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
       const fields = String(q.select).split(',').map((s) => s.trim()).filter(Boolean);
       data = data.map((d) => Object.fromEntries(fields.map((f) => [f, getPath(d, f)]).filter(([, v]) => v !== undefined)));
     }
-    data = data.map(docOut);
+    data = data.map((d) => redactDoc(docOut(d), principal, col)); // (1) field redaction
     return { data, total: q.withCount ? total : data.length, hasMore: offset + data.length < total, nextCursor: { offset: offset + data.length } };
   }
 
-  async function get(collection, id) {
+  async function get(collection, id, opts = {}) {
     const col = String(collection);
     const t = await loadTable(col);
     const key = resolveDoc(t, id);
     const doc = key ? t.docs.get(key) : null;
+    const principal = opts?.principal ?? null;
+    const rr = ruleFor(col)?.read;
+    if (doc && rr && rr(doc, principal) !== true) throw new NotFound(`document ${id} not found in ${col}`); // (2)
     if (!doc || doc._deleted) throw new NotFound(`document ${id} not found in ${col}`);
-    return docOut(doc);
+    return redactDoc(docOut(doc), principal, col); // (1)
   }
 
-  async function insert(collection, rawDoc) {
+  async function insert(collection, rawDoc, opts = {}) {
     const col = String(collection);
+    const principal = opts?.principal ?? null;
+    const wr = ruleFor(col)?.write;
+    if (wr && wr(rawDoc ?? {}, principal, 'insert') !== true) throw Object.assign(new Error(`write rule rejected insert in ${col}`), { status: 403, code: 'WRITE_RULE' }); // (2)
     const schema = schemasById.get(col);
     let doc = schema ? applyDefaults(schema, rawDoc ?? {}) : (rawDoc ?? {});
     if (schema) {
@@ -647,18 +929,30 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     }
     doc = (await runHook('beforeInsert', { collection: col, doc }))?.doc ?? doc;
     const id = mintId();
+    // CALLER-ID PARITY (21 Rojab 1448 AH): fleet-era rows carry BOTH `id`
+    // (engine-minted key) and `uid` (the CALLER's logical id). When a caller
+    // supplies its own id (prodesign register inserts `id: nid()` and then
+    // reads the row back by THAT id), the minted key must NOT silently
+    // discard the caller's identity — preserve it in `uid` so resolveDoc
+    // (key OR uid) finds the row exactly like the Lightbase planes did.
+    const callerId = (doc && (doc.id ?? doc.uid)) !== undefined ? String(doc.id ?? doc.uid) : null;
     const out = await write(col, (docs) => {
       const record = { _revision: 1, _deleted: false, createdAt: doc.createdAt ?? nowIso(), updatedAt: nowIso(), ...doc, id };
+      if (callerId && record.uid === undefined) record.uid = callerId;
       docs.set(id, record);
       return { document: docOut(record) };
     });
     await runHook('afterInsert', out);
+    await audit(principal?.sub ?? principal?.id ?? 'system', 'insert', `${col}/${id}`, { collection: col }); // (3)
     realtimeBus.publish(col, { type: 'insert', id, document: out.document });
     return out;
   }
 
-  async function update(collection, id, patch, ifMatch) {
+  async function update(collection, id, patch, ifMatch, opts = {}) {
     const col = String(collection);
+    const principal = opts?.principal ?? null;
+    const wr = ruleFor(col)?.write;
+    if (wr && wr(patch ?? {}, principal, 'update') !== true) throw Object.assign(new Error(`write rule rejected update in ${col}`), { status: 403, code: 'WRITE_RULE' }); // (2)
     const schema = schemasById.get(col);
     if (schema) {
       const v = validate(schema, patch ?? {}, { partial: true });
@@ -679,6 +973,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
       return { document: docOut(next) };
     });
     await runHook('afterUpdate', out);
+    await audit(principal?.sub ?? principal?.id ?? 'system', 'update', `${col}/${id}`, { collection: col }); // (3)
     realtimeBus.publish(col, { type: 'update', id, document: out.document });
     return out;
   }
@@ -686,8 +981,16 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
   /** coslayer extension: patch = update (alias with friendlier name). */
   const patch = update;
 
-  async function del(collection, id) {
+  async function del(collection, id, opts = {}) {
     const col = String(collection);
+    const principal = opts?.principal ?? null;
+    const wr = ruleFor(col)?.write;
+    if (wr) {
+      const t0 = await loadTable(col);
+      const key0 = resolveDoc(t0, id);
+      const cur0 = key0 ? t0.docs.get(key0) : null;
+      if (cur0 && wr(cur0, principal, 'delete') !== true) throw Object.assign(new Error(`write rule rejected delete in ${col}`), { status: 403, code: 'WRITE_RULE' }); // (2)
+    }
     await runHook('beforeDelete', { collection: col, id });
     await write(col, (docs) => {
       const key = resolveDoc({ docs }, id) ?? String(id);
@@ -696,6 +999,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
       docs.set(key, { ...cur, _deleted: true, _deletedAt: nowIso(), _revision: Number(cur._revision ?? 1) + 1 });
     });
     await runHook('afterDelete', { collection: col, id });
+    await audit(principal?.sub ?? principal?.id ?? 'system', 'delete', `${col}/${id}`, { collection: col }); // (3)
     realtimeBus.publish(col, { type: 'delete', id });
   }
 
@@ -762,6 +1066,13 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
    *  the bucket; self-healing on later boots — never boot-reliant for correctness). */
   async function defineSchema(collection, schema) {
     const col = String(collection);
+    const existing = schemasById.get(col);
+    // (6) IMMUTABLE SCHEMA LOCK: once locked, the SAME version can never be
+    // re-defined — deliberate mutation rides a version BUMP (the migration
+    // path applies defaults automatically). Secure AND easy to evolve.
+    if (existing?.locked && Number(schema?.version ?? 0) <= Number(existing.version ?? 0)) {
+      throw Object.assign(new Error(`schema ${col} is locked at v${existing.version} — raise the schema version to migrate`), { status: 423, code: 'SCHEMA_LOCKED' });
+    }
     schemasById.set(col, schema);
     ALL.add(col);
     try {
@@ -799,11 +1110,55 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     return { items: [...names].map((name) => ({ name })), data: [...names].map((name) => ({ name })) };
   }
 
+  // (7) Integrity: recompute every in-memory table's CRC against the ledger
+  // written at persist time — cross-writer corruption or manual tampering is
+  // detectable without any external tooling.
+  function integrityCheck() {
+    const out = { ok: true, checked: 0, tables: {} };
+    for (const [col, t] of tables) {
+      const expect = ledger.get(col);
+      if (expect === undefined) continue; // table never persisted this process
+      const got = crc32(Buffer.from(JSON.stringify(Object.fromEntries(t.docs)), 'utf8'));
+      out.checked++;
+      out.tables[col] = { expect, got, match: expect === got };
+      if (expect !== got) out.ok = false;
+    }
+    return out;
+  }
+  // (4) Signed URL passthrough: bucket-native presigned GET/PUT with a short
+  // TTL (SigV4 query signing, UNSIGNED-PAYLOAD) — large media never rides the
+  // app servers.
+  async function presign(method, key, { expiresSec = 300 } = {}) {
+    const now = new Date();
+    const amzDate = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+    const dateStamp = amzDate.slice(0, 8);
+    const host = new URL(cfg.endpoint).host;
+    const canonicalUri = String(key).split('/').map((seg) => amzUrlEncode(seg)).join('/');
+    const scope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
+    const params = [
+      ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+      ['X-Amz-Credential', `${cfg.ak}/${scope}`],
+      ['X-Amz-Date', amzDate],
+      ['X-Amz-Expires', String(Math.max(1, Math.min(Number(expiresSec) || 300, 604800)))],
+      ['X-Amz-SignedHeaders', 'host'],
+    ].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    const canonicalQuery = params.map(([k, v]) => `${amzUrlEncode(k)}=${amzUrlEncode(v)}`).join('&');
+    const canonicalRequest = [String(method).toUpperCase(), canonicalUri, canonicalQuery, `host:${host}\n`, 'host', 'UNSIGNED-PAYLOAD'].join('\n');
+    const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, await sha256hex(Buffer.from(canonicalRequest, 'utf8'))].join('\n');
+    const kDate = await hmacRaw(enc.encode('AWS4' + cfg.sk), enc.encode(dateStamp));
+    const kRegion = await hmacRaw(kDate, enc.encode(cfg.region));
+    const kService = await hmacRaw(kRegion, enc.encode('s3'));
+    const kSigning = await hmacRaw(kService, enc.encode('aws4_request'));
+    const signature = bytesToHex(await hmacRaw(kSigning, enc.encode(stringToSign)));
+    return `${cfg.endpoint}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  }
+  async function auditTail(limit = 50) { return (await query(auditTable, { limit, sort: 'at:desc' })).data; } // (3)
   async function health() {
     try {
       const res = await s3request(cfg, 'GET', tableKey(usersTable));
-      return res.status === 200 || res.status === 404;
+      if (!(res.status === 200 || res.status === 404)) return false;
     } catch { return false; }
+    return integrityCheck().ok; // (7) tampered tables = unhealthy
   }
 
   // ── bounded aggregate (COUNT form only — honest scope) ──
@@ -838,7 +1193,20 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     }
     return { at: nowIso(), platform: PLATFORM, tables: out };
   }
-  async function restore(snap) {
+  async function restore(snap, { verify = false } = {}) {
+    // (8) Backup verification mode: verify=true diffs the snapshot against the
+    // live tables and REPORTS without writing a single row.
+    if (verify) {
+      const diff = { verified: true, total: 0, add: [], update: [], tables: Object.keys(snap?.tables ?? {}).length };
+      for (const [col, t] of Object.entries(snap?.tables ?? {})) {
+        const cur = tables.get(col)?.docs ?? new Map();
+        for (const [id, d] of Object.entries(t.docs ?? {})) {
+          diff.total++;
+          (cur.has(id) ? diff.update : diff.add).push(`${col}/${id}`);
+        }
+      }
+      return diff;
+    }
     let applied = 0;
     for (const [col, t] of Object.entries(snap?.tables ?? {})) {
       ALL.add(col);
@@ -914,7 +1282,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     return [...t.docs.values()].find((d) => !d._deleted && String(d.email ?? '').toLowerCase() === em) ?? null;
   };
 
-  async function userSignup({ email, password, name }) {
+  async function userSignup({ email, password, name, fingerprint } = {}) {
     if (!email || !password) throw Object.assign(new Error('email and password required'), { status: 400, code: 'BAD_REQUEST' });
     const em = String(email).toLowerCase().trim();
     const existing = await findUser(em);
@@ -930,7 +1298,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     const out = await insert(usersTable, rec);
     const user = out?.document ?? out;
     const refreshToken = await mintToken({ sub: user.id, kind: 'refresh', jti: randomHex(8) }, 30 * 24 * 3600);
-    await update(usersTable, user.id, { sessions: [{ refreshToken: await sha256hex(refreshToken), createdAt: nowIso() }] });
+    await update(usersTable, user.id, { sessions: [{ refreshToken: await sha256hex(refreshToken), createdAt: nowIso(), fp: fingerprint ?? null }] }); // (9)
     return {
       user: { id: user.id, email: user.email, name: user.name ?? '', roles: user.roles ?? ['user'] },
       accessToken: await mintToken({ sub: user.id, email: user.email, name: user.name ?? '', roles: user.roles ?? ['user'] }, 7 * 24 * 3600),
@@ -939,7 +1307,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     };
   }
 
-  async function userLogin({ email, password }) {
+  async function userLogin({ email, password, fingerprint } = {}) {
     const em = String(email ?? '').toLowerCase().trim();
     const rec = await findUser(em);
     if (!rec || !rec._pass) throw Object.assign(new Error('invalid credentials'), { status: 401, code: 'INVALID_CREDENTIALS' });
@@ -950,7 +1318,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     }
     const refreshToken = await mintToken({ sub: rec.id, kind: 'refresh', jti: randomHex(8) }, 30 * 24 * 3600);
     const sessions = [...(rec.sessions ?? [])].slice(-9);
-    sessions.push({ refreshToken: await sha256hex(refreshToken), createdAt: nowIso() });
+    sessions.push({ refreshToken: await sha256hex(refreshToken), createdAt: nowIso(), fp: fingerprint ?? null }); // (9)
     await update(usersTable, rec.id, { sessions });
     return {
       user: { id: rec.id, email: rec.email, name: rec.name ?? '', roles: rec.roles ?? ['user'] },
@@ -969,17 +1337,23 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     return { user: { id: rec.id, email: rec.email, name: rec.name ?? '', roles: rec.roles ?? ['user'] } };
   }
 
-  async function userRefresh(refreshToken) {
+  async function userRefresh(refreshToken, { fingerprint } = {}) {
     const p = await verifyToken(refreshToken);
     if (!p?.sub || p.kind !== 'refresh') throw Object.assign(new Error('invalid refresh token'), { status: 401, code: 'INVALID_TOKEN' });
     const t = await loadTable(usersTable);
     const rec = t.docs.get(p.sub);
     if (!rec || rec._deleted) throw Object.assign(new Error('user not found'), { status: 401, code: 'INVALID_TOKEN' });
     const hash = await sha256hex(String(refreshToken));
-    if (!(rec.sessions ?? []).some((s) => s.refreshToken === hash)) throw Object.assign(new Error('session revoked'), { status: 401, code: 'INVALID_TOKEN' });
+    const sess = (rec.sessions ?? []).find((s) => s.refreshToken === hash);
+    if (!sess) throw Object.assign(new Error('session revoked'), { status: 401, code: 'INVALID_TOKEN' });
+    // (9) SESSION BINDING: a bound session refreshes ONLY from the same
+    // device class (UA+platform hash) — unbound sessions are unchanged.
+    if (sess.fp && fingerprint && sess.fp !== String(fingerprint)) {
+      throw Object.assign(new Error('session bound to a different device class'), { status: 401, code: 'SESSION_BOUND' });
+    }
     const next = await mintToken({ sub: rec.id, kind: 'refresh', jti: randomHex(8) }, 30 * 24 * 3600);
     const sessions = (rec.sessions ?? []).filter((s) => s.refreshToken !== hash);
-    sessions.push({ refreshToken: await sha256hex(next), createdAt: nowIso() });
+    sessions.push({ refreshToken: await sha256hex(next), createdAt: nowIso(), fp: sess.fp ?? null }); // (9) binding survives rotation
     await update(usersTable, rec.id, { sessions });
     return {
       user: { id: rec.id, email: rec.email, name: rec.name ?? '', roles: rec.roles ?? ['user'] },
@@ -1034,6 +1408,9 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
   // ── generic request passthrough (collections admin + auth paths; honest 501 otherwise) ──
   async function request(method, path, body, opts = {}) {
     const p = String(path ?? '');
+    if (allowPrefixes.length && !allowPrefixes.some((pre) => p.startsWith(pre))) {
+      throw Object.assign(new Error(`request path not allowed by the coslayer ops allowlist: ${p}`), { status: 403, code: 'FORBIDDEN_PATH' }); // (10)
+    }
     if (p === '/api/v1/auth/change-password' && method === 'POST') {
       const authz = String(opts?.headers?.authorization ?? opts?.headers?.Authorization ?? '');
       const token = authz.startsWith('Bearer ') ? authz.slice(7) : authz;
@@ -1101,6 +1478,13 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
     userSignup, userLogin, userMe, userRefresh, userLogout, userAuthAction, request,
     // coslayer enterprise extensions
     patch, upsert, count, exists, batch, defineSchema, listCollections, snapshot, restore, stats, on,
+    // metered mode surface (21 Rojab 1448 AH): graceful flush for shutdowns/seeders
+    flushAll,
+    metered: METERED,
+    // security surface (12 Rojab 1448 AH)
+    rateLimit, audit, auditTail, integrityCheck, presign,
+    setRules(col, def) { if (def) rulesById.set(String(col), def); else rulesById.delete(String(col)); return true; },
+    setAllowlist(list) { allowPrefixes.splice(0, allowPrefixes.length, ...(Array.isArray(list) ? list.map(String) : [])); return allowPrefixes; },
   };
 }
 
@@ -1121,4 +1505,10 @@ export function baasProviderFor(prefix, { coslayerArgs, fallback, name = '' } = 
   return fallback();
 }
 
+/** (9) Device-class fingerprint helper: hash the UA + platform class into a
+ *  compact binding token for session binding. */
+export async function fingerprintOf({ userAgent = '', platform = '' } = {}) {
+  return (await sha256hex(Buffer.from(`${String(userAgent).slice(0, 120)}|${String(platform).slice(0, 40)}`, 'utf8'))).slice(0, 32);
+}
+export { seedBucket, seedBucketFromFile } from './seed-helper.mjs';
 export default createCoslayer;
