@@ -460,17 +460,23 @@
   };
   async function render() {
     if (!S.me) { renderAuth(); return; }
-    const approval = S.me.org?.approval ?? 'active';
-    if (approval !== 'active' && S.route.section !== 'pending') { location.hash = '#/pending'; S.route = parseHash(); }
-    if (approval === 'active' && S.route.section === 'pending') { location.hash = '#/monitors'; S.route = parseHash(); }
+    // pending/suspended/rejected organizations are pinned to the waiting room
+    // BEFORE any section lookup — 'pending' is intentionally not in SECTIONS.
+    if ((S.me.org?.approval ?? 'active') !== 'active') {
+      if (S.route.section !== 'pending') { location.hash = '#/pending'; S.route = parseHash(); }
+      sseClose();
+      document.title = 'Pending approval — Uptime Monitor';
+      renderPending();
+      return;
+    }
+    if (S.route.section === 'pending') { location.hash = '#/monitors'; S.route = parseHash(); }
     S.route = parseHash();
     // '#/monitors/<id>' renders the detail section; plain '#/monitors' the grid
     if (S.route.section === 'monitors' && S.route.arg) S.route.section = 'monitor';
     if (S.route.section === 'onboarding' && !isAdmin()) { location.hash = '#/monitors'; S.route = parseHash(); }
     if (!SECTIONS[S.route.section]) { location.hash = '#/monitors'; return; }
-    if (S.route.section === 'pending') { sseClose(); document.title = 'Pending approval — Uptime Monitor'; renderPending(); return; }
     // G11 onboarding: first-run guided setup for newly approved orgs
-    if (approval === 'active' && S.me.org && S.me.org.onboarded !== true && isAdmin() && S.route.section !== 'onboarding') {
+    if (S.me.org && S.me.org.onboarded !== true && isAdmin() && S.route.section !== 'onboarding') {
       try {
         const r = await api('/api/monitors');
         if (!(r.data ?? []).length && !sessionStorage.getItem('um-onboarded')) { location.hash = '#/onboarding'; S.route = parseHash(); }
