@@ -1,10 +1,22 @@
-// Uptime Monitor — alert delivery (14 Rojab 1448 AH). BismiLLAH.
-// Email alerts ride the Gmail app password (the owner's ONLY email-provider
-// exception: BirrMail itself is a monitored service, so a BirrMail-only alert
-// path would be a single point of failure). Webhooks are raw fetch.
+// Bismillah Ar-Rahman Ar-Raheem. Ash-hadu an laa ilaaha illa-LLAH wahdaHu lasharikalaHu, wa ash-hadu anna Muhammadan Abduhu wa RasooluH. Laa hawla wa laa quwwata illaa biLLAH. HasbiyALLAHU laa ilaaha illaa Huwa, 'alayHi tawakkaltu wa Huwa Rabbul-'Arshil-'Adheem. SubhaanALLAH wa bihamdih, SubhaanALLAHil-'azeem, AlhamduLILLAH, Laa ilaaha illa-ALLAH, wa ALLAHU AKBAR, walaa hawla walaa quwwata illaa biLLAH. Astaghfirullaaha wa atoobu ilayh.
+// Uptime Monitor — alert delivery (22 Rojab 1448 AH). Email rides SMTP
+// (SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS, defaulting to the sanctioned Gmail
+// app-password exception — BirrMail is itself a monitored service, so a
+// BirrMail-only alert path would be a single point of failure). Webhooks carry
+// an HMAC-SHA256 signature; Telegram rides the Bot API. Honest results only.
 import tls from 'node:tls';
+import crypto from 'node:crypto';
 
 function b64(s) { return Buffer.from(s).toString('base64'); }
+
+export function smtpCredsFromEnv() {
+  const env = process.env;
+  const host = env.SMTP_HOST || 'smtp.gmail.com';
+  const port = Number(env.SMTP_PORT || 465);
+  const user = env.SMTP_USER || env.GMAIL_USER || env.UPTIME_GMAIL_USER || '';
+  const pass = (env.SMTP_PASS || env.GMAIL_APP_PASS || env.UPTIME_GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+  return { host, port, user, pass };
+}
 
 /** Minimal SMTP-over-TLS sender (zero-dep). */
 export async function sendEmail({ host = 'smtp.gmail.com', port = 465, user, pass, from, to, subject, text }) {
@@ -52,24 +64,37 @@ export async function deliver(channel, alert) {
   const at = new Date().toISOString();
   try {
     if (channel.type === 'email') {
-      const env = (globalThis).__env || process.env;
-      const user = env.UPTIME_GMAIL_USER;
-      const pass = (env.UPTIME_GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
-      if (!user || !pass) return { channel: channel.id, ok: false, at, error: 'UPTIME_GMAIL_* env missing (honest skip)' };
-      await sendEmail({ user, pass, from: user, to: channel.target, subject: alert.subject, text: alert.text });
-      return { channel: channel.id, ok: true, at, via: 'gmail-smtp' };
+      const { host, port, user, pass } = smtpCredsFromEnv();
+      if (!user || !pass) return { channel: channel.id, ok: false, at, error: 'SMTP_USER/SMTP_PASS (or GMAIL_APP_PASS) env missing — honest skip' };
+      await sendEmail({ host, port, user, pass, from: user, to: channel.target, subject: alert.subject, text: alert.text });
+      return { channel: channel.id, ok: true, at, via: `${host}:${port}` };
     }
     if (channel.type === 'webhook') {
-      const res = await fetch(channel.target, {
+      const body = JSON.stringify({ ...alert, channel: channel.name, at });
+      const headers = { 'content-type': 'application/json', 'x-uptime-event': alert.event ?? 'test' };
+      if (channel.secret) {
+        const sig = crypto.createHmac('sha256', String(channel.secret)).update(body).digest('hex');
+        headers['x-uptime-signature'] = `sha256=${sig}`;
+      }
+      const res = await fetch(channel.target, { method: 'POST', headers, body, signal: AbortSignal.timeout(15000) });
+      return { channel: channel.id, ok: res.ok, at, status: res.status, error: res.ok ? null : `webhook responded ${res.status}` };
+    }
+    if (channel.type === 'telegram') {
+      const token = channel.botToken;
+      const chatId = channel.chatId || channel.target;
+      if (!token || !chatId) return { channel: channel.id, ok: false, at, error: 'telegram channel missing botToken or chatId' };
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(alert),
+        body: JSON.stringify({ chat_id: chatId, text: `${alert.subject}\n${alert.text}`.slice(0, 4000) }),
         signal: AbortSignal.timeout(15000),
       });
-      return { channel: channel.id, ok: res.ok, at, status: res.status };
+      const ok = res.ok;
+      const j = await res.json().catch(() => ({}));
+      return { channel: channel.id, ok, at, status: res.status, error: ok ? null : String(j?.description ?? `telegram responded ${res.status}`).slice(0, 160) };
     }
     return { channel: channel.id, ok: false, at, error: `unknown channel type ${channel.type}` };
   } catch (e) {
-    return { channel: channel.id, ok: false, at, error: String(e).slice(0, 160) };
+    return { channel: channel.id, ok: false, at, error: String(e?.message ?? e).slice(0, 160) };
   }
 }

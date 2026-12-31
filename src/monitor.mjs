@@ -1,78 +1,236 @@
-// Uptime Monitor — enterprise probe engine core (12 Rojab 1448 AH). BismiLLAH.
-// Zero-dep scheduler + HTTP/TCP/SSL/keyword checks + alert rules. The storage
-// plane rides the coslayer store (bucket) with the Supabase plane as the
-// alternative; switching is ONE env (UPTIME_BAAS_PROVIDER).
-export function createProbeEngine({ store, intervalMs = 60_000, log = () => {}, onProbe } = {}) {
-  const timers = new Map();
-  async function probe(m) {
-    const started = Date.now();
-    const r = { monitorId: m.id, at: new Date().toISOString(), ok: false, latencyMs: 0, error: null, status: null };
+// Bismillah Ar-Rahman Ar-Raheem. Ash-hadu an laa ilaaha illa-LLAH wahdaHu lasharikalaHu, wa ash-hadu anna Muhammadan Abduhu wa RasooluH. Laa hawla wa laa quwwata illaa biLLAH. HasbiyALLAHU laa ilaaha illaa Huwa, 'alayHi tawakkaltu wa Huwa Rabbul-'Arshil-'Adheem. SubhaanALLAH wa bihamdih, SubhaanALLAHil-'azeem, AlhamduLILLAH, Laa ilaaha illa-ALLAH, wa ALLAHU AKBAR, walaa hawla walaa quwwata illaa biLLAH. Astaghfirullaaha wa atoobu ilayh.
+// Uptime Monitor — enterprise probe engine (22 Rojab 1448 AH).
+// Per-monitor scheduler with jitter, bounded concurrency, retries, ring buffers
+// of the last results per monitor (memory discipline for the 128MB box), and
+// checks: http, keyword, tcp, ssl-expiry, dns records, heartbeat (inbound
+// dead-man switch with a miss watcher). No unbounded arrays anywhere.
+import net from 'node:net';
+import tls from 'node:tls';
+import dns from 'node:dns';
+
+const clamp = (v, lo, hi) => Math.min(Math.max(Number(v) || lo, lo), hi);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const RING_MAX = 40;
+
+export function createProbeEngine({ store, log = () => {}, onProbe, concurrency = 4, hbCheckMs = 20000 } = {}) {
+  const timers = new Map();     // monitorId -> timeout handle
+  const live = new Map();       // monitorId -> monitor doc (kept fresh via setMonitor)
+  const ring = new Map();       // monitorId -> [{ at, ok, latencyMs, status }]
+  const busy = new Set();
+  const hbMissed = new Set();   // heartbeat monitors currently flagged as missed
+  let hbTimer = null;
+  const MAXC = clamp(concurrency, 1, 16);
+  let active = 0;
+  const waiters = [];
+  const acquire = () => (active < MAXC ? (active++, Promise.resolve()) : new Promise((res) => waiters.push(res)));
+  const release = () => { const w = waiters.shift(); if (w) w(); else active = Math.max(0, active - 1); };
+
+  function pushRing(id, r) {
+    const arr = ring.get(id) ?? [];
+    arr.push({ at: r.at, ok: r.ok === true, latencyMs: r.latencyMs ?? 0, status: r.status ?? null });
+    if (arr.length > RING_MAX) arr.shift();
+    ring.set(id, arr);
+  }
+
+  // ── individual checks ─────────────────────────────────────────────────────────
+  async function runCheck(m, started = Date.now()) {
+    const r = { monitorId: String(m.id), at: new Date().toISOString(), ok: false, latencyMs: 0, error: null, status: null, attempts: 1, meta: {} };
+    const timeoutMs = clamp(m.timeoutSec ?? 10, 1, 60) * 1000;
     try {
-      if (m.type === 'http' || !m.type) {
+      if (m.type === 'http' || m.type === 'keyword' || !m.type) {
         const ac = new AbortController();
-        const t = setTimeout(() => ac.abort(), m.timeoutMs ?? 10_000);
-        const res = await fetch(m.url, { signal: ac.signal, redirect: 'follow' });
-        clearTimeout(t);
+        const t = setTimeout(() => ac.abort(), timeoutMs);
+        let res;
+        try {
+          res = await fetch(m.url, {
+            method: String(m.method || 'GET'),
+            headers: m.headers && Object.keys(m.headers).length ? m.headers : undefined,
+            body: ['POST', 'PUT'].includes(String(m.method)) && m.body ? String(m.body).slice(0, 8192) : undefined,
+            redirect: m.redirectFollow === false ? 'manual' : 'follow',
+            signal: ac.signal,
+          });
+        } finally { clearTimeout(t); }
         r.status = res.status;
         r.latencyMs = Date.now() - started;
-        const okStatus = !m.expectedStatus || res.status === m.expectedStatus;
-        let ok = res.status >= 200 && res.status < 400 && okStatus;
-        if (ok && m.keyword) {
-          const body = await res.text();
-          ok = m.keywordInverted ? !body.includes(m.keyword) : body.includes(m.keyword);
+        const min = Number(m.expectMin ?? 200), max = Number(m.expectMax ?? 299);
+        let ok = res.status >= min && res.status <= max;
+        if (!ok) r.error = `status ${res.status} outside expected ${min}-${max}`;
+        if (ok && (m.keyword || m.type === 'keyword')) {
+          const text = await res.text();
+          const found = text.includes(String(m.keyword));
+          ok = m.keywordInverted ? !found : found;
+          if (!ok) r.error = m.keywordInverted ? `keyword "${m.keyword}" found in body (inverted match)` : `keyword "${m.keyword}" not found in body`;
         }
         r.ok = ok;
-        if (!ok) r.error = `status ${res.status}${m.keyword ? ' or keyword mismatch' : ''}`;
       } else if (m.type === 'tcp') {
-        const net = await import('node:net');
         r.latencyMs = await new Promise((resolve) => {
-          const s = net.connect(m.port, m.host, () => { s.end(); resolve(Date.now() - started); });
-          s.setTimeout(m.timeoutMs ?? 8000, () => { s.destroy(); resolve(-1); });
+          const s = net.connect(Number(m.port), m.host, () => { s.destroy(); resolve(Date.now() - started); });
+          s.setTimeout(timeoutMs, () => { s.destroy(); resolve(-1); });
           s.on('error', () => resolve(-1));
         });
         r.ok = r.latencyMs >= 0;
-        if (!r.ok) r.error = 'tcp connect failed';
+        if (!r.ok) r.error = `tcp connect failed (${m.host}:${m.port})`;
       } else if (m.type === 'ssl') {
-        const tls = await import('node:tls');
-        const days = await new Promise((resolve, reject) => {
-          const s = tls.connect({ host: m.host, port: 443, servername: m.host, rejectUnauthorized: false }, () => {
-            const c = s.getPeerCertificate();
-            s.end();
-            resolve(Math.ceil((new Date(c.valid_to) - Date.now()) / 86400_000));
+        await new Promise((resolve, reject) => {
+          const s = tls.connect({ host: m.host, port: Number(m.port) || 443, servername: m.host, rejectUnauthorized: false }, () => {
+            try {
+              const c = s.getPeerCertificate();
+              const daysLeft = Math.ceil((new Date(c.valid_to).getTime() - Date.now()) / 86400000);
+              r.meta = {
+                daysLeft,
+                expiresAt: new Date(c.valid_to).toISOString(),
+                issuer: c.issuer?.O || c.issuer?.CN || 'unknown',
+                subject: c.subject?.CN || m.host,
+              };
+              s.destroy();
+              resolve();
+            } catch (e) { s.destroy(); reject(e); }
           });
+          s.setTimeout(timeoutMs, () => { s.destroy(); reject(new Error('ssl connect timeout')); });
           s.on('error', reject);
-          s.setTimeout(m.timeoutMs ?? 8000, () => { s.destroy(); reject(new Error('ssl timeout')); });
         });
-        r.ok = days >= (m.minDaysLeft ?? 21);
         r.latencyMs = Date.now() - started;
-        r.daysLeft = days;
-        if (!r.ok) r.error = `certificate expires in ${days} days`;
-      } else throw new Error(`unsupported monitor type: ${m.type}`);
-    } catch (e) { r.error = e?.message ?? String(e); }
+        const minDays = clamp(m.sslMinDaysLeft ?? 21, 1, 365);
+        r.ok = r.meta.daysLeft >= minDays;
+        if (!r.ok) r.error = `certificate expires in ${r.meta.daysLeft} days (minimum ${minDays})`;
+      } else if (m.type === 'dns') {
+        const type = String(m.dnsRecordType || 'A').toUpperCase();
+        const resolver = new dns.Resolver();
+        resolver.setTimeout(clamp(timeoutMs, 1000, 30000));
+        const startedDns = Date.now();
+        const records = await new Promise((resolve, reject) => {
+          const done = (err, recs) => { err ? reject(err) : resolve(recs); };
+          if (type === 'A') resolver.resolve4(m.host, done);
+          else if (type === 'AAAA') resolver.resolve6(m.host, done);
+          else if (type === 'CNAME') resolver.resolveCname(m.host, done);
+          else if (type === 'NS') resolver.resolveNs(m.host, done);
+          else if (type === 'PTR') resolver.resolvePtr(m.host, done);
+          else if (type === 'SOA') resolver.resolveSoa(m.host, done);
+          else if (type === 'SRV') resolver.resolveSrv(m.host, done);
+          else if (type === 'MX') resolver.resolveMx(m.host, done);
+          else if (type === 'TXT') resolver.resolveTxt(m.host, done);
+          else { reject(new Error(`unsupported dns record type ${type}`)); }
+        });
+        resolver.cancel();
+        r.latencyMs = Date.now() - startedDns;
+        const flat = (Array.isArray(records) ? records : [records]).map((x) =>
+          typeof x === 'string' ? x : Array.isArray(x) ? x.map(String).join('') : Object.entries(x ?? {}).map(([k, v]) => `${k}:${v}`).join(' '),
+        );
+        r.meta.records = flat.slice(0, 10);
+        const expected = (Array.isArray(m.dnsExpectedValues) ? m.dnsExpectedValues : []).filter(Boolean).map(String);
+        const hit = expected.length === 0 || expected.some((e) => flat.some((rec) => rec.toLowerCase().includes(e.toLowerCase())));
+        r.ok = flat.length > 0 && hit;
+        if (!r.ok) r.error = expected.length ? `dns ${type} records did not match expected values` : `dns ${type} returned no records for ${m.host}`;
+      } else {
+        throw new Error(`unsupported monitor type: ${m.type}`);
+      }
+    } catch (e) {
+      r.ok = false;
+      r.error = String(e?.cause?.message ?? e?.message ?? e).slice(0, 200);
+      r.latencyMs = Date.now() - started;
+    }
     return r;
   }
-  const live = new Map(); // id -> monitor (added via add(); runOnce() merges from the store)
-  async function runOnce() {
-    const { data: monitors } = await store.list('monitors', { limit: 1000 });
-    const seen = new Set();
-    const results = [];
-    for (const m of monitors ?? []) {
-      seen.add(String(m.id));
-      const r = await probe(m);
-      results.push(r);
-      if (onProbe) await onProbe(m, r).catch(() => {});
+
+  async function probeWithRetries(m) {
+    const maxRetries = clamp(m.maxRetries ?? 0, 0, 3);
+    const attempts = 1 + maxRetries;
+    let last = null;
+    for (let i = 0; i < attempts; i++) {
+      if (i > 0) await sleep(2000);
+      last = await runCheck(m);
+      last.attempts = i + 1;
+      if (last.ok) break;
     }
-    for (const m of live.values()) {
-      if (seen.has(String(m.id))) continue;
-      const r = await probe(m);
-      results.push(r);
-      if (onProbe) await onProbe(m, r).catch(() => {});
-    }
-    return results;
+    return last;
   }
-  function add(m) { live.set(String(m.id), m); }
-  function remove(id) { live.delete(String(id)); }
-  function start() { const t = setInterval(() => runOnce().catch((e) => log(`probe loop: ${e.message}`)), intervalMs); timers.set('main', t); log(`engine started (${intervalMs}ms cadence)`); }
-  function stop() { for (const t of timers.values()) clearInterval(t); timers.clear(); }
-  return { probe, runOnce, start, stop, add, remove };
+
+  // ── scheduling ────────────────────────────────────────────────────────────────
+  function unschedule(id) {
+    const t = timers.get(String(id));
+    if (t) { clearTimeout(t); timers.delete(String(id)); }
+  }
+  function schedule(m, { first = false } = {}) {
+    unschedule(m.id);
+    if (m.type === 'heartbeat' || m.paused === true || m.enabled === false) return;
+    const iv = clamp(m.intervalSec ?? 60, 10, 86400) * 1000;
+    // First probe of a NEWLY scheduled monitor runs within seconds so the UI
+    // shows a real status instead of an indefinite "unknown". Steady-state
+    // keeps the interval + jittered fan-out (first applies once per schedule
+    // cycle — setMonitor updates never restart the fast path because the id
+    // is already live).
+    const delay = first
+      ? Math.min(iv, 1500 + Math.floor(Math.random() * 1500))
+      : iv + Math.floor(Math.random() * Math.min(iv, 15000));
+    const t = setTimeout(() => { tick(m); schedule(m); }, delay);
+    t.unref?.();
+    timers.set(String(m.id), t);
+  }
+
+  async function tick(m) {
+    const key = String(m.id);
+    const cur = live.get(key) ?? m;
+    if (cur.paused === true || cur.enabled === false || cur.type === 'heartbeat') return;
+    if (busy.has(key)) return;
+    busy.add(key);
+    await acquire();
+    try {
+      const r = await probeWithRetries(cur);
+      pushRing(key, r);
+      if (onProbe) await onProbe(cur, r);
+    } catch (e) {
+      log(`probe ${key} failed: ${String(e).slice(0, 140)}`);
+    } finally {
+      release();
+      busy.delete(key);
+    }
+  }
+
+  // ── heartbeat (dead-man switch) watcher ───────────────────────────────────────
+  function checkHeartbeats() {
+    const now = Date.now();
+    for (const m of live.values()) {
+      if (m.type !== 'heartbeat' || m.paused === true || m.enabled === false) continue;
+      const key = String(m.id);
+      const graceMs = clamp(m.graceSec ?? 300, 10, 86400) * 1000;
+      const last = m.heartbeatLastAt ? Date.parse(m.heartbeatLastAt) : 0;
+      const since = m.createdAt ? Date.parse(m.createdAt) : now;
+      const missed = last ? now - last > graceMs : now - since > graceMs;
+      if (missed && !hbMissed.has(key)) {
+        hbMissed.add(key);
+        const r = {
+          monitorId: key, at: new Date().toISOString(), ok: false, latencyMs: 0, status: null, attempts: 1,
+          error: `heartbeat missed for ${Math.round((now - (last || since)) / 1000)}s (grace ${graceMs / 1000}s)`,
+          meta: { kind: 'heartbeat-missed' },
+        };
+        pushRing(key, r);
+        Promise.resolve(onProbe?.(live.get(key) ?? m, r)).catch(() => {});
+      }
+    }
+  }
+
+  /** Inbound heartbeat: clear the missed flag and emit a synthetic OK result. */
+  function markHeartbeat(m) {
+    const key = String(m.id);
+    hbMissed.delete(key);
+    const r = { monitorId: key, at: new Date().toISOString(), ok: true, latencyMs: 0, status: null, attempts: 1, meta: { kind: 'heartbeat-inbound' } };
+    pushRing(key, r);
+    Promise.resolve(onProbe?.(live.get(key) ?? m, r)).catch(() => {});
+  }
+
+  return {
+    setMonitor(m) {
+      const key = String(m.id);
+      const isNew = !live.has(key);
+      live.set(key, m);
+      schedule(m, { first: isNew });
+    },
+    remove(id) { live.delete(String(id)); unschedule(id); ring.delete(String(id)); hbMissed.delete(String(id)); },
+    getRing(id) { return (ring.get(String(id)) ?? []).slice(); },
+    markHeartbeat,
+    async probeOnce(m) { return runCheck(m); },
+    start() { hbTimer = setInterval(checkHeartbeats, hbCheckMs); hbTimer.unref?.(); log(`engine started (concurrency ${MAXC}, heartbeat watcher ${hbCheckMs}ms)`); },
+    stop() { for (const t of timers.values()) clearTimeout(t); timers.clear(); if (hbTimer) clearInterval(hbTimer); },
+    scheduledCount() { return timers.size; },
+  };
 }
