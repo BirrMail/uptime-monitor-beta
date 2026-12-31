@@ -16,6 +16,9 @@ const TABLES = {
   probe_results: 'um_probe_results', incidents: 'um_incidents', alert_channels: 'um_alert_channels',
   alert_deliveries: 'um_alert_deliveries', status_pages: 'um_status_pages',
   maintenance_windows: 'um_maintenance_windows', audit_log: 'um_audit_log', api_keys: 'um_api_keys',
+  // UP-1 enterprise revamp (22 Rojab 1448 AH)
+  plans: 'um_plans', subscriptions: 'um_subscriptions', invoices: 'um_invoices',
+  platform_settings: 'um_platform_settings', status_subscribers: 'um_status_subscribers',
 };
 
 const SCHEMA = [
@@ -73,6 +76,25 @@ const SCHEMA = [
     id TEXT PRIMARY KEY, org_id TEXT, key_hash TEXT UNIQUE, doc JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
   `CREATE INDEX IF NOT EXISTS um_api_keys_org_idx ON um_api_keys (org_id)`,
+  // UP-1 enterprise revamp (22 Rojab 1448 AH): monetization + platform planes
+  `CREATE TABLE IF NOT EXISTS um_plans (
+    id TEXT PRIMARY KEY, doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+  `CREATE TABLE IF NOT EXISTS um_subscriptions (
+    id TEXT PRIMARY KEY, org_id TEXT, status TEXT, doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+  `CREATE INDEX IF NOT EXISTS um_subscriptions_org_idx ON um_subscriptions (org_id)`,
+  `CREATE TABLE IF NOT EXISTS um_invoices (
+    id TEXT PRIMARY KEY, org_id TEXT, status TEXT, doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+  `CREATE INDEX IF NOT EXISTS um_invoices_org_idx ON um_invoices (org_id)`,
+  `CREATE TABLE IF NOT EXISTS um_platform_settings (
+    id TEXT PRIMARY KEY, doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+  `CREATE TABLE IF NOT EXISTS um_status_subscribers (
+    id TEXT PRIMARY KEY, org_id TEXT, doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+  `CREATE INDEX IF NOT EXISTS um_status_subscribers_org_idx ON um_status_subscribers (org_id)`,
 ];
 
 function pgConfigFromEnv() {
@@ -105,7 +127,7 @@ export async function pgPlane({ log = (m) => console.log(`[pgstore] ${m}`) } = {
   await client.connect(); // throws honestly when the host is unreachable
   log(`pg connected (host=${cfg.host || 'connection-string'}) — ensuring schema`);
   for (const stmt of SCHEMA) await client.query(stmt);
-  log('schema ensured (12 tables + indexes)');
+  log(`schema ensured (${SCHEMA.length} statements + indexes)`);
 
   const t = (col) => TABLES[col] ?? `um_${String(col).replace(/[^a-z_]/g, '')}`;
   // mirror columns per collection: [column -> doc field]
@@ -228,7 +250,7 @@ export async function pgPlane({ log = (m) => console.log(`[pgstore] ${m}`) } = {
     return doc;
   }
 
-  async function delete(col, id) {
+  async function del(col, id) {
     await client.query(`DELETE FROM ${t(col)} WHERE id = $1`, [String(id)]);
     return { ok: true };
   }
@@ -283,6 +305,6 @@ export async function pgPlane({ log = (m) => console.log(`[pgstore] ${m}`) } = {
 
   return {
     kind: 'supabase', transport: 'pg', purgeRetention, slaSamples, probeStats, health,
-    list, get, insert, update, delete,
+    list, get, insert, update, delete: del,
   };
 }

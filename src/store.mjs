@@ -10,6 +10,9 @@ export const COLLECTIONS = [
   'orgs', 'users', 'sessions', 'monitors', 'probe_results', 'incidents',
   'alert_channels', 'alert_deliveries', 'status_pages', 'maintenance_windows',
   'audit_log', 'api_keys',
+  // UP-1 enterprise revamp (22 Rojab 1448 AH): monetization + platform admin
+  // + status-page subscriber planes.
+  'plans', 'subscriptions', 'invoices', 'platform_settings', 'status_subscribers',
 ];
 
 // ── query builders (shared by every plane; coslayer-compatible shape) ─────────

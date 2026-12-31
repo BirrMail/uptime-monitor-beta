@@ -3,7 +3,9 @@
 // (SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS, defaulting to the sanctioned Gmail
 // app-password exception — BirrMail is itself a monitored service, so a
 // BirrMail-only alert path would be a single point of failure). Webhooks carry
-// an HMAC-SHA256 signature; Telegram rides the Bot API. Honest results only.
+// an HMAC-SHA256 signature; Telegram rides the Bot API; Slack, Discord and
+// Microsoft Teams ride their native incoming-webhook formats (G9). Honest
+// results only.
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
@@ -78,6 +80,31 @@ export async function deliver(channel, alert) {
       }
       const res = await fetch(channel.target, { method: 'POST', headers, body, signal: AbortSignal.timeout(15000) });
       return { channel: channel.id, ok: res.ok, at, status: res.status, error: res.ok ? null : `webhook responded ${res.status}` };
+    }
+    if (channel.type === 'slack') {
+      const res = await fetch(channel.target, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: `*${alert.subject}*\n${alert.text}`.slice(0, 3900) }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const txt = await res.text().catch(() => '');
+      return { channel: channel.id, ok: res.ok, at, status: res.status, error: res.ok ? null : `slack responded ${res.status} ${txt.slice(0, 120)}` };
+    }
+    if (channel.type === 'discord') {
+      const res = await fetch(channel.target, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'Uptime Monitor', content: `**${alert.subject}**\n${alert.text}`.slice(0, 1900) }),
+        signal: AbortSignal.timeout(15000),
+      });
+      return { channel: channel.id, ok: res.ok, at, status: res.status, error: res.ok ? null : `discord responded ${res.status}` };
+    }
+    if (channel.type === 'teams') {
+      const res = await fetch(channel.target, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: `**${alert.subject}**<br>${String(alert.text).replace(/\n/g, '<br>')}`.slice(0, 6000) }),
+        signal: AbortSignal.timeout(15000),
+      });
+      return { channel: channel.id, ok: res.ok, at, status: res.status, error: res.ok ? null : `teams responded ${res.status}` };
     }
     if (channel.type === 'telegram') {
       const token = channel.botToken;

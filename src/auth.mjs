@@ -77,17 +77,19 @@ export function createAuthService({ store, log = () => {} } = {}) {
     return data?.[0] ?? null;
   }
 
-  async function createOrgWithOwner({ orgName, email, password, name }) {
+  async function createOrgWithOwner({ orgName, email, password, name, approval = 'active' }) {
     const e = String(email).trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw Object.assign(new Error('invalid email address'), { status: 400, code: 'BAD_EMAIL' });
     if (String(password || '').length < 8) throw Object.assign(new Error('password must be at least 8 characters'), { status: 400, code: 'WEAK_PASSWORD' });
     if (await findUserByEmail(e)) throw Object.assign(new Error('an account with this email already exists'), { status: 409, code: 'EMAIL_TAKEN' });
-    const org = await store.insert('orgs', { name: String(orgName || 'My Org').slice(0, 120), createdAt: nowIso(), updatedAt: nowIso() });
+    // G2: signup-created orgs pass approval='pending' (platform admin gate);
+    // the bootstrap owner org passes approval='active' explicitly.
+    const org = await store.insert('orgs', { name: String(orgName || 'My Org').slice(0, 120), approval, createdAt: nowIso(), updatedAt: nowIso() });
     const user = await store.insert('users', {
-      orgId: String(org.id), email: e, name: String(name || '').slice(0, 120), role: 'owner',
+      orgId: String(org.id), email: e, name: String(name || '').slice(0, 120), role: 'owner', status: 'active',
       passwordHash: hashPassword(password), totp: { enabled: false }, createdAt: nowIso(), updatedAt: nowIso(),
     });
-    await auditInsert(org.id, user, 'auth.signup', 'org', org.id, { email: e, orgName: org.name });
+    await auditInsert(org.id, user, 'auth.signup', 'org', org.id, { email: e, orgName: org.name, approval });
     return { org, user };
   }
 

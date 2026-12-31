@@ -15,7 +15,7 @@ function parseHHMM(s) {
   return [h, mm];
 }
 
-export function createIncidentEngine({ store, alerts, log = () => {} } = {}) {
+export function createIncidentEngine({ store, alerts, log = () => {}, onIncidentEvent = null } = {}) {
   const state = new Map(); // monitorId -> { openId, lastResolvedAt, consecFail }
   const winCache = new Map(); // orgId -> { at, windows }
 
@@ -35,10 +35,18 @@ export function createIncidentEngine({ store, alerts, log = () => {} } = {}) {
     }
     const minutes = now.getHours() * 60 + now.getMinutes();
     const dow = now.getDay();
+    const nowIso = now.toISOString();
     return (cache.windows ?? []).some((w) => {
-      if (Number(w.dayOfWeek) !== dow) return false;
       const ids = Array.isArray(w.monitorIds) ? w.monitorIds.map(String) : [];
       if (ids.length && !ids.includes(String(monitorId))) return false;
+      // one-off windows (G15): explicit start/end ISO datetimes
+      if (w.kind === 'once') {
+        const s = w.startAt ? Date.parse(w.startAt) : null;
+        const e = w.endAt ? Date.parse(w.endAt) : null;
+        if (s == null || e == null) return false;
+        return now.getTime() >= s && now.getTime() <= e;
+      }
+      if (Number(w.dayOfWeek) !== dow) return false;
       const s = parseHHMM(w.startHHMM), e = parseHHMM(w.endHHMM);
       if (!s || !e) return false;
       const sm = s[0] * 60 + s[1], em = e[0] * 60 + e[1];
@@ -63,6 +71,7 @@ export function createIncidentEngine({ store, alerts, log = () => {} } = {}) {
           log(`incident resolved: ${m.name} after ${durationSec}s`);
           const maint = await isUnderMaintenance(m.orgId, key);
           if (!maint) await alerts?.deliverForMonitor(m, updated ?? { ...inc, status: 'resolved', resolvedAt, durationSec }, 'recovery');
+          Promise.resolve(onIncidentEvent?.(m, updated ?? inc, 'recovery')).catch((e) => log(`incident event hook: ${String(e).slice(0, 120)}`));
         }
       }
       return;
@@ -90,11 +99,12 @@ export function createIncidentEngine({ store, alerts, log = () => {} } = {}) {
     const inc = await store.insert('incidents', {
       orgId: String(m.orgId), monitorId: key, monitorName: m.name, monitorType: m.type,
       status: 'open', openedAt: r.at, summary: `${m.name} is DOWN — ${r.error}`, cause: r.error,
-      flapCount: 0, latencyMs: r.latencyMs ?? null,
+      flapCount: 0, latencyMs: r.latencyMs ?? null, updates: [], postMortem: null,
     });
     s.openId = String(inc.id);
     log(`incident opened: ${m.name} — ${r.error}`);
     await alerts?.deliverForMonitor(m, inc, 'down');
+    Promise.resolve(onIncidentEvent?.(m, inc, 'down')).catch((e) => log(`incident event hook: ${String(e).slice(0, 120)}`));
   }
 
   async function ack(incidentId, user) {
@@ -122,5 +132,28 @@ export function createIncidentEngine({ store, alerts, log = () => {} } = {}) {
     state.delete(key);
   }
 
-  return { handleResult, ack, isUnderMaintenance, resolveForDeletedMonitor };
+  /** Timestamped status-page update (G4): investigating/identified/monitoring/resolved. */
+  async function addUpdate(incidentId, { body, status }, author) {
+    const inc = await store.get('incidents', incidentId);
+    if (!inc) throw Object.assign(new Error('incident not found'), { status: 404, code: 'NOT_FOUND' });
+    const updates = Array.isArray(inc.updates) ? inc.updates.slice(-49) : [];
+    const entry = { at: new Date().toISOString(), body: String(body).slice(0, 2000), status: String(status || 'investigating'), author: author?.email ?? 'system' };
+    updates.push(entry);
+    const patch = { updates };
+    if (status === 'resolved' && inc.status !== 'resolved') {
+      patch.status = 'resolved';
+      patch.resolvedAt = entry.at;
+      patch.durationSec = Math.max(1, Math.round((Date.parse(entry.at) - Date.parse(inc.openedAt)) / 1000));
+    }
+    const updated = await store.update('incidents', incidentId, patch);
+    if (patch.status === 'resolved') {
+      const m = { id: inc.monitorId, orgId: inc.orgId, name: inc.monitorName, type: inc.monitorType };
+      const st = state.get(String(inc.monitorId));
+      if (st && st.openId === String(incidentId)) st.openId = null;
+      Promise.resolve(onIncidentEvent?.(m, updated, 'recovery')).catch(() => {});
+    }
+    return updated;
+  }
+
+  return { handleResult, ack, isUnderMaintenance, resolveForDeletedMonitor, addUpdate };
 }

@@ -153,7 +153,7 @@ export function validateMonitor(input, { partial = false } = {}) {
   return { ok: true, value: out };
 }
 
-const CHANNEL_TYPES = ['email', 'webhook', 'telegram'];
+const CHANNEL_TYPES = ['email', 'webhook', 'telegram', 'slack', 'discord', 'teams'];
 export function validateChannel(input, { partial = false } = {}) {
   const errors = [];
   const out = {};
@@ -172,7 +172,7 @@ export function validateChannel(input, { partial = false } = {}) {
     if (!target && !partial) fail(errors, 'target is required');
     if (target) {
       if (t === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) fail(errors, 'email channel target must be a valid email');
-      if (t === 'webhook' && !/^https?:\/\/.+/i.test(target) && !/^http:\/\/(127\.0\.0\.1|localhost)/i.test(target)) fail(errors, 'webhook target must be a valid URL');
+      if (['webhook', 'slack', 'discord', 'teams'].includes(t) && !/^https?:\/\/.+/i.test(target)) fail(errors, `${t} channel target must be a valid https URL`);
       out.target = target.slice(0, 500);
     }
   }
@@ -229,24 +229,40 @@ export function validateMaintenance(input, { partial = false } = {}) {
     if (!name) fail(errors, 'name is required');
     else out.name = name.slice(0, 120);
   }
-  if (has('dayOfWeek') || !partial) {
+  // kind: 'weekly' (recurring weekday window — the classic) or 'once'
+  // (explicit start/end ISO datetimes — G15 one-off maintenance).
+  const kind = has('kind') ? String(input.kind ?? 'weekly').toLowerCase() : (partial ? undefined : 'weekly');
+  if (kind !== undefined && !['weekly', 'once'].includes(kind)) fail(errors, 'kind must be weekly or once');
+  else if (kind !== undefined) out.kind = kind;
+  const k = out.kind;
+  if (has('dayOfWeek') || (!partial && k !== 'once')) {
     const d = Number(input.dayOfWeek);
     if (!Number.isInteger(d) || d < 0 || d > 6) fail(errors, 'dayOfWeek must be 0 (Sunday) to 6 (Saturday)');
     else out.dayOfWeek = d;
   }
-  for (const k of ['startHHMM', 'endHHMM']) {
-    if (has(k) || !partial) {
-      const v = String(input[k] ?? '').trim();
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) fail(errors, `${k} must be HH:MM (24h)`);
-      else out[k] = v;
+  for (const kk of ['startHHMM', 'endHHMM']) {
+    if (has(kk) || (!partial && k !== 'once')) {
+      const v = String(input[kk] ?? '').trim();
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) fail(errors, `${kk} must be HH:MM (24h)`);
+      else out[kk] = v;
     }
   }
+  for (const kk of ['startAt', 'endAt']) {
+    if (has(kk) || (!partial && k === 'once')) {
+      const v = String(input[kk] ?? '').trim();
+      const ts = Date.parse(v);
+      if (!v || Number.isNaN(ts)) fail(errors, `${kk} must be an ISO datetime`);
+      else out[kk] = new Date(ts).toISOString();
+    }
+  }
+  if (!partial && k === 'once' && out.startAt && out.endAt && out.startAt >= out.endAt) fail(errors, 'endAt must be after startAt');
   if (has('monitorIds')) {
     const arr = Array.isArray(input.monitorIds) ? input.monitorIds : [];
     out.monitorIds = arr.map((x) => String(x)).slice(0, 500);
   }
+  if (has('note')) out.note = String(input.note ?? '').slice(0, 500) ?? '';
   if (errors.length) return { ok: false, errors };
-  if (!partial) out.monitorIds = out.monitorIds ?? [];
+  if (!partial) { out.monitorIds = out.monitorIds ?? []; out.note = out.note ?? ''; out.kind = out.kind ?? 'weekly'; }
   return { ok: true, value: out };
 }
 
@@ -260,4 +276,102 @@ export function validateApiKey(input) {
   if (bad.length) errors.push(`unknown scopes: ${bad.join(', ')} (allowed: ${SCOPES.join(', ')})`);
   if (errors.length) return { ok: false, errors };
   return { ok: true, value: { label, scopes } };
+}
+
+// ── UP-1 enterprise additions (22 Rojab 1448 AH) ───────────────────────────
+
+export function validateTeamInvite(input) {
+  const errors = [];
+  const email = String(input.email ?? '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(errors, 'email must be a valid address');
+  const role = String(input.role ?? 'viewer').toLowerCase();
+  if (!['viewer', 'admin'].includes(role)) fail(errors, 'role must be viewer or admin (owner is not assignable)');
+  const password = String(input.password ?? '');
+  if (password.length < 8) fail(errors, 'password must be at least 8 characters');
+  const name = String(input.name ?? '').trim().slice(0, 120);
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value: { email, role, password, name } };
+}
+
+export function validateIncidentUpdate(input) {
+  const errors = [];
+  const body = String(input.body ?? '').trim();
+  if (!body) fail(errors, 'body is required');
+  const status = String(input.status ?? 'investigating').toLowerCase();
+  if (!['investigating', 'identified', 'monitoring', 'resolved'].includes(status)) {
+    fail(errors, 'status must be investigating, identified, monitoring or resolved');
+  }
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value: { body: body.slice(0, 2000), status } };
+}
+
+export function validatePostMortem(input) {
+  const errors = [];
+  const out = {};
+  const rootCause = String(input.rootCause ?? '').trim();
+  if (!rootCause) fail(errors, 'rootCause is required');
+  else out.rootCause = rootCause.slice(0, 4000);
+  out.remediation = String(input.remediation ?? '').trim().slice(0, 4000) || '';
+  out.summary = String(input.summary ?? '').trim().slice(0, 300) || '';
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value: out };
+}
+
+export function validateSubscriber(input) {
+  const errors = [];
+  const email = String(input.email ?? '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(errors, 'a valid email is required to subscribe');
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value: { email } };
+}
+
+export function validatePlan(input, { partial = false } = {}) {
+  const errors = [];
+  const out = {};
+  const has = (k) => Object.prototype.hasOwnProperty.call(input ?? {}, k);
+  if (has('name') || !partial) {
+    const name = String(input.name ?? '').trim();
+    if (!name) fail(errors, 'name is required');
+    else out.name = name.slice(0, 80);
+  }
+  if (has('priceMonthly')) {
+    const n = Number(input.priceMonthly);
+    if (!Number.isFinite(n) || n < 0 || n > 1000000) fail(errors, 'priceMonthly must be a number >= 0');
+    else out.priceMonthly = Math.round(n * 100) / 100;
+  }
+  if (has('currency')) {
+    const c = String(input.currency ?? 'USD').trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(c)) fail(errors, 'currency must be a 3-letter ISO code');
+    else out.currency = c;
+  }
+  if (has('maxMonitors')) {
+    const n = Number(input.maxMonitors);
+    if (!Number.isInteger(n) || n < 1 || n > 100000) fail(errors, 'maxMonitors must be a positive integer');
+    else out.maxMonitors = n;
+  }
+  if (has('minIntervalSec')) {
+    const n = Number(input.minIntervalSec);
+    if (!Number.isInteger(n) || n < 10 || n > 86400) fail(errors, 'minIntervalSec must be 10-86400');
+    else out.minIntervalSec = n;
+  }
+  if (has('features')) {
+    const arr = Array.isArray(input.features) ? input.features : String(input.features ?? '').split('|');
+    out.features = arr.map((s) => String(s).trim().slice(0, 120)).filter(Boolean).slice(0, 12);
+  }
+  if (has('enabled')) out.enabled = bool(input.enabled) ?? true;
+  if (has('sortOrder')) {
+    const n = Number(input.sortOrder);
+    if (!Number.isInteger(n)) fail(errors, 'sortOrder must be an integer');
+    else out.sortOrder = n;
+  }
+  if (errors.length) return { ok: false, errors };
+  if (!partial) {
+    out.priceMonthly = out.priceMonthly ?? 0;
+    out.currency = out.currency ?? 'USD';
+    out.maxMonitors = out.maxMonitors ?? 10;
+    out.minIntervalSec = out.minIntervalSec ?? 60;
+    out.features = out.features ?? [];
+    out.enabled = out.enabled ?? true;
+  }
+  return { ok: true, value: out };
 }
