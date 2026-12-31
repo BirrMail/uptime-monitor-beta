@@ -457,14 +457,14 @@ async function handleAuthRoutes(req, res, url, ip) {
     const { org, user } = await auth.createOrgWithOwner({ orgName, name, email, password, approval: 'pending' });
     const { token } = await auth.createSession(user, { ua: req.headers['user-agent'] ?? '', ip });
     setSessionCookie(res, token, req);
-    await audit(null, { id: null, email: 'platform-watcher' }, 'platform.org_signup', 'org', org.id, { orgName: org.name, email }).catch(() => {});
+    audit(null, { id: null, email: 'platform-watcher' }, 'platform.org_signup', 'org', org.id, { orgName: org.name, email }).catch(() => {});
     return json(res, 201, { user: publicUser(user), org: { id: org.id, name: org.name, approval: org.approval ?? 'pending' } });
   }
 
   if (path === '/auth/login' && req.method === 'POST') {
     if (!authRateLimit(`login:${ip}:${String(b.email ?? '').toLowerCase()}`, 10, 300000)) return err(res, 429, 'RATE_LIMITED', 'too many attempts; wait five minutes');
     const user = await auth.findUserByEmail(b.email);
-    if (!user || !verifyPassword(b.password, user.passwordHash)) {
+    if (!user || !(await verifyPassword(b.password, user.passwordHash))) {
       await audit(user?.orgId ?? null, user ?? null, 'auth.login_failed', 'user', user?.id ?? '', { email: String(b.email ?? '').slice(0, 120), ip }).catch(() => {});
       return err(res, 401, 'BAD_CREDENTIALS', 'email or password is incorrect');
     }
@@ -480,9 +480,9 @@ async function handleAuthRoutes(req, res, url, ip) {
     if (orgCheck?.approval === 'suspended') return err(res, 403, 'ORG_SUSPENDED', 'this organization is suspended by the platform operator');
     if (orgCheck?.approval === 'rejected') return err(res, 403, 'ORG_REJECTED', 'this organization was not approved — contact the platform operator');
     const { token } = await auth.createSession(user, { ua: req.headers['user-agent'] ?? '', ip });
-    await store.update('users', user.id, { lastLoginAt: new Date().toISOString() }).catch(() => {});
+    store.update('users', user.id, { lastLoginAt: new Date().toISOString() }).catch(() => {});
     setSessionCookie(res, token, req);
-    await audit(user.orgId, user, 'auth.login', 'user', user.id, { ip: ip.slice(0, 60) });
+    audit(user.orgId, user, 'auth.login', 'user', user.id, { ip: ip.slice(0, 60) }).catch(() => {});
     const org = await store.get('orgs', user.orgId);
     return json(res, 200, { user: publicUser(user), org: org ? { id: org.id, name: org.name, approval: org.approval ?? 'active' } : null });
   }
@@ -527,9 +527,9 @@ async function handleAuthRoutes(req, res, url, ip) {
   }
 
   if (path === '/auth/password' && req.method === 'POST') {
-    if (!verifyPassword(b.current, user.passwordHash)) return err(res, 401, 'BAD_CREDENTIALS', 'current password is incorrect');
+    if (!(await verifyPassword(b.current, user.passwordHash))) return err(res, 401, 'BAD_CREDENTIALS', 'current password is incorrect');
     if (String(b.next ?? '').length < 8) return err(res, 400, 'WEAK_PASSWORD', 'new password must be at least 8 characters');
-    await store.update('users', user.id, { passwordHash: hashPassword(b.next), updatedAt: new Date().toISOString() });
+    await store.update('users', user.id, { passwordHash: await hashPassword(b.next), updatedAt: new Date().toISOString() });
     await audit(user.orgId, user, 'auth.password_changed', 'user', user.id, {});
     return json(res, 200, { ok: true });
   }

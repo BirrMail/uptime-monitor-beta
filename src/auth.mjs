@@ -3,6 +3,8 @@
 // per-user salt, hashed session tokens, org/user/session services, RBAC and
 // secret-at-rest encryption (AES-256-GCM keyed from SESSION_SECRET).
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+const scryptAsync = promisify(crypto.scrypt);
 
 export const ROLES = { viewer: 0, admin: 1, owner: 2 };
 export const SESSION_COOKIE = 'um_sess';
@@ -12,20 +14,22 @@ export function roleAtLeast(role, min) {
   return (ROLES[role] ?? -1) >= (ROLES[min] ?? 0);
 }
 
-export function hashPassword(pw) {
+/** Hash a password (async scrypt — the CPU-throttled box must never stall the
+ *  whole event loop on a synchronous KDF). Same wire format as before. */
+export async function hashPassword(pw) {
   const N = 16384, r = 8, p = 1;
   const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(String(pw), salt, 32, { N, r, p });
+  const hash = await scryptAsync(String(pw), salt, 32, { N, r, p });
   return `s1$${N}$${r}$${p}$${salt.toString('base64')}$${hash.toString('base64')}`;
 }
 
-export function verifyPassword(pw, stored) {
+export async function verifyPassword(pw, stored) {
   try {
     const [v, N, r, p, saltB64, hashB64] = String(stored || '').split('$');
     if (v !== 's1' || !saltB64 || !hashB64) return false;
     const salt = Buffer.from(saltB64, 'base64');
     const expect = Buffer.from(hashB64, 'base64');
-    const got = crypto.scryptSync(String(pw), salt, expect.length, { N: Number(N), r: Number(r), p: Number(p) });
+    const got = await scryptAsync(String(pw), salt, expect.length, { N: Number(N), r: Number(r), p: Number(p) });
     return crypto.timingSafeEqual(got, expect);
   } catch { return false; }
 }
@@ -87,9 +91,10 @@ export function createAuthService({ store, log = () => {} } = {}) {
     const org = await store.insert('orgs', { name: String(orgName || 'My Org').slice(0, 120), approval, createdAt: nowIso(), updatedAt: nowIso() });
     const user = await store.insert('users', {
       orgId: String(org.id), email: e, name: String(name || '').slice(0, 120), role: 'owner', status: 'active',
-      passwordHash: hashPassword(password), totp: { enabled: false }, createdAt: nowIso(), updatedAt: nowIso(),
+      passwordHash: await hashPassword(password), totp: { enabled: false }, createdAt: nowIso(), updatedAt: nowIso(),
     });
-    await auditInsert(org.id, user, 'auth.signup', 'org', org.id, { email: e, orgName: org.name, approval });
+    // audit trail is honest but must never sit on the signup critical path
+    auditInsert(org.id, user, 'auth.signup', 'org', org.id, { email: e, orgName: org.name, approval }).catch(() => {});
     return { org, user };
   }
 
@@ -101,9 +106,9 @@ export function createAuthService({ store, log = () => {} } = {}) {
     if (await findUserByEmail(e)) throw Object.assign(new Error('an account with this email already exists'), { status: 409, code: 'EMAIL_TAKEN' });
     const user = await store.insert('users', {
       orgId: String(orgId), email: e, name: String(name || '').slice(0, 120), role,
-      passwordHash: hashPassword(password), totp: { enabled: false }, createdAt: nowIso(), updatedAt: nowIso(),
+      passwordHash: await hashPassword(password), totp: { enabled: false }, createdAt: nowIso(), updatedAt: nowIso(),
     });
-    await auditInsert(orgId, user, 'auth.user_created', 'user', user.id, { email: e, role });
+    auditInsert(orgId, user, 'auth.user_created', 'user', user.id, { email: e, role }).catch(() => {});
     return user;
   }
 
