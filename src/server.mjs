@@ -1,27 +1,34 @@
 // Bismillah Ar-Rahman Ar-Raheem. Ash-hadu an laa ilaaha illa-LLAH wahdaHu lasharikalaHu, wa ash-hadu anna Muhammadan Abduhu wa RasooluH. Laa hawla wa laa quwwata illaa biLLAH. HasbiyALLAHU laa ilaaha illaa Huwa, 'alayHi tawakkaltu wa Huwa Rabbul-'Arshil-'Adheem. SubhaanALLAH wa bihamdih, SubhaanALLAHil-'azeem, AlhamduLILLAH, Laa ilaaha illa-ALLAH, wa ALLAHU AKBAR, walaa hawla walaa quwwata illaa biLLAH. Astaghfirullaaha wa atoobu ilayh.
-// Uptime Monitor — enterprise server (22 Rojab 1448 AH). Zero-dep node:http.
+// Uptime Monitor — enterprise server (22 Rojab 1448 AH, UP-1 revamp). Zero-dep node:http.
 // Auth (orgs/users/sessions, scrypt, TOTP 2FA), monitors full CRUD, SLA
-// percentiles, alert channels (email/webhook+HMAC/telegram), incidents with
-// flapping suppression, maintenance windows, public status pages (SSE live),
-// SVG badges, public API v1 with scoped keys + rate limiting, realtime SSE,
-// audit log, heartbeat dead-man switch inbound, kiosk NOC wall, /healthz,
-// /openapi.json. White-light-first enterprise dashboard served from src/ui.mjs.
+// percentiles, alert channels (email/webhook+HMAC/telegram/slack/discord/teams),
+// incidents with flapping suppression + updates + post-mortems, maintenance
+// windows (weekly + one-off), public status pages (SSE live, 90-day bars,
+// incident timeline, subscribers), styled SVG badges, public API v1 with scoped
+// keys + rate limiting, realtime SSE, audit log, heartbeat dead-man switch
+// inbound, kiosk NOC wall, /healthz, /openapi.json. UP-1 adds: account approval
+// gating, platform admin plane (env-credentialed, never stored in DB),
+// monetization (plans/subscriptions/invoices + Flutterwave checkout + webhook),
+// team management, data export, marketing surface, guided onboarding,
+// broadcast + feature flags. White-light-first enterprise dashboard from src/ui.mjs.
 import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { dataPlane, eq, and, gte } from './store.mjs';
+import { dataPlane, eq, and, gte, lt } from './store.mjs';
 import { createAuthService, hashPassword, verifyPassword, sha256hex, SESSION_COOKIE, SESSION_TTL_DAYS, roleAtLeast, protectSecret, revealSecret } from './auth.mjs';
 import { generateTotpSecret, verifyTotp, otpauthUri } from './totp.mjs';
 import { qrSvg } from './qr.mjs';
 import { createProbeEngine } from './monitor.mjs';
 import { createIncidentEngine } from './incidents.mjs';
 import { createAlertRouter } from './alerts.mjs';
-import { validateMonitor, validateChannel, validateStatusPage, validateMaintenance, validateApiKey } from './validate.mjs';
+import { sendEmail } from './notify.mjs';
+import { seedPlans, billingProvider, nextInvoiceNumber, periodWindow, checkMonitorQuota } from './billing.mjs';
+import { validateMonitor, validateChannel, validateStatusPage, validateMaintenance, validateApiKey, validateTeamInvite, validateIncidentUpdate, validatePostMortem, validateSubscriber, validatePlan } from './validate.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const startedAt = Date.now();
@@ -44,13 +51,90 @@ const APP_CSS = readAsset('app.css');
 const APP_JS = readAsset('app.js');
 const STATUS_JS = readAsset('status.js');
 const KIOSK_JS = readAsset('kiosk.js');
+const MKT_JS = readAsset('marketing.js');
+const ADMIN_JS = readAsset('admin.js');
 const ui = await import('./ui.mjs');
 
 // ── services ──────────────────────────────────────────────────────────────────
 const store = await dataPlane(log);
 const auth = createAuthService({ store, log });
 const alerts = createAlertRouter({ store, log });
-const incidents = createIncidentEngine({ store, alerts, log });
+
+// ── platform settings (feature flags + broadcast) — single doc, cached 30s ───
+let settingsCache = { at: 0, doc: null };
+async function platformSettings(force = false) {
+  if (!force && settingsCache.doc && Date.now() - settingsCache.at < 30000) return settingsCache.doc;
+  let doc = await store.get('platform_settings', 'platform').catch(() => null);
+  if (!doc) {
+    doc = await store.insert('platform_settings', {
+      id: 'platform', flags: { signupEnabled: true, maintenanceMode: false }, broadcast: null,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    }).catch(() => ({ id: 'platform', flags: { signupEnabled: true }, broadcast: null }));
+  }
+  settingsCache = { at: Date.now(), doc };
+  return doc;
+}
+async function savePlatformSettings(patch) {
+  const cur = await platformSettings(true);
+  const next = await store.update('platform_settings', 'platform', { ...patch, updatedAt: new Date().toISOString() });
+  settingsCache = { at: Date.now(), doc: next ?? { ...cur, ...patch } };
+  return settingsCache.doc;
+}
+
+// ── status-page subscriber emails (G14) — fired by the incident engine hook ──
+async function notifyStatusSubscribers(monitor, incident, kind) {
+  try {
+    if (!monitor?.orgId) return;
+    const { data: pages } = await store.list('status_pages', { filter: eq('orgId', String(monitor.orgId)), limit: 50 });
+    const smtp = (await import('./notify.mjs')).smtpCredsFromEnv();
+    const when = new Date().toISOString();
+    for (const page of pages ?? []) {
+      const sel = (page.monitorIds ?? []).map(String);
+      if (sel.length && !sel.includes(String(monitor.id))) continue;
+      const { data: subs } = await store.list('status_subscribers', { filter: and(eq('orgId', String(page.orgId)), eq('slug', String(page.slug))), limit: 1000 });
+      for (const sub of subs ?? []) {
+        if (!sub.email) continue;
+        const subject = kind === 'down'
+          ? `[STATUS] ${incident?.monitorName ?? monitor.name} is down — ${page.name}`
+          : `[STATUS] ${incident?.monitorName ?? monitor.name} has recovered — ${page.name}`;
+        const text = `${incident?.monitorName ?? monitor.name}: ${kind === 'down' ? 'DOWN' : 'RECOVERED'}\nAt: ${when}\nSummary: ${incident?.summary ?? ''}\nLatest update: ${(incident?.updates ?? []).slice(-1)[0]?.body ?? 'n/a'}\n\nLive page: ${process.env.UPTIME_PUBLIC_BASE_URL || ''}/status/${page.slug}\nYou receive this because you subscribed to updates on the ${page.name} status page.\n— Uptime Monitor`;
+        await sendEmail({ ...smtp, to: sub.email, subject, text }).catch(() => null);
+      }
+    }
+  } catch (e) { log(`status subscriber notify failed: ${String(e).slice(0, 140)}`); }
+}
+
+const incidents = createIncidentEngine({ store, alerts, log, onIncidentEvent: notifyStatusSubscribers });
+
+// ── platform admin (env-credentialed, NEVER stored in the database) ──────────
+// A separate auth area: stateless HMAC-signed cookie minted only after the
+// request credentials match ADMIN_EMAIL / ADMIN_PASSWORD from the environment.
+const ADMIN_COOKIE = 'um_admin';
+const ADMIN_CONFIGURED = Boolean(process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD);
+function adminCookieKey() {
+  return crypto.scryptSync(process.env.SESSION_SECRET || `uptime-admin-${process.env.ADMIN_EMAIL ?? ''}`, 'uptime-admin-cookie-salt', 32);
+}
+function mintAdminToken() {
+  const body = Buffer.from(JSON.stringify({ exp: Date.now() + 12 * 3600000, jti: crypto.randomBytes(8).toString('hex') })).toString('base64url');
+  const sig = crypto.createHmac('sha256', adminCookieKey()).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+function verifyAdminToken(token) {
+  if (!token) return false;
+  const [body, sig] = String(token).split('.');
+  if (!body || !sig) return false;
+  const expect = crypto.createHmac('sha256', adminCookieKey()).update(body).digest('base64url');
+  const a = Buffer.from(sig); const b = Buffer.from(expect);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try { return Date.now() < (JSON.parse(Buffer.from(body, 'base64url').toString('utf8')).exp ?? 0); } catch { return false; }
+}
+function adminFromReq(req) { return verifyAdminToken(getCookie(req, ADMIN_COOKIE)); }
+function setAdminCookie(res, token) {
+  res.setHeader('set-cookie', `${ADMIN_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${12 * 3600}`);
+}
+function clearAdminCookie(res) {
+  res.setHeader('set-cookie', `${ADMIN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+}
 
 // ── SSE hub ───────────────────────────────────────────────────────────────────
 const hub = {
@@ -137,6 +221,11 @@ function err(res, code, codeStr, message) {
 }
 function html(res, code, body, headers = {}) {
   res.writeHead(code, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers });
+  res.end(body);
+}
+/** Raw text response (CSV exports etc. — must NOT be JSON.stringify'd). */
+function raw(res, code, body, headers = {}) {
+  res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff', ...headers });
   res.end(body);
 }
 async function readBody(req, cap = 262144) {
@@ -256,6 +345,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/assets/app.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(APP_JS);
     if (p === '/assets/status.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(STATUS_JS);
     if (p === '/assets/kiosk.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(KIOSK_JS);
+    if (p === '/assets/marketing.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(MKT_JS);
+    if (p === '/assets/admin.js') return res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' }).end(ADMIN_JS);
 
     // ── public, no-auth endpoints ──
     if (p === '/healthz') {
@@ -273,10 +364,35 @@ const server = http.createServer(async (req, res) => {
       return json(res, storeOk ? 200 : 503, body);
     }
     if (p === '/openapi.json') return json(res, 200, openApiDoc());
-    if (p.startsWith('/badge/')) return await handleBadge(req, res, decodeURIComponent(p.slice('/badge/'.length).replace(/\.svg$/, '')));
+    if (p.startsWith('/badge/')) return await handleBadge(req, res, decodeURIComponent(p.slice('/badge/'.length).replace(/\.svg$/, '')), url);
     if (p.startsWith('/heartbeat/')) return await handleHeartbeat(req, res, decodeURIComponent(p.slice('/heartbeat/'.length)));
     if (p === '/echo' || p === '/echo/') return await handleEcho(req, res);
     if (p.startsWith('/status/')) return await handleStatusPage(req, res, url);
+
+    // ── UP-1 public surfaces (marketing data, billing webhook/return) ──
+    if (p === '/api/public/plans' && req.method === 'GET') {
+      const { data } = await store.list('plans', { limit: 50 });
+      const plans = (data ?? []).filter((x) => x.enabled !== false).sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99));
+      return json(res, 200, { data: plans, provider: billingProvider(log).name, billingEnabled: Boolean(process.env.FLW_SECRET_KEY) });
+    }
+    if (p === '/api/public/demo' && req.method === 'GET') {
+      // live demo widget data: the platform's own honest self-status
+      let storeOk = true;
+      try { await store.list('orgs', { limit: 1 }); } catch { storeOk = false; }
+      const { data: openIncs } = await store.list('incidents', { filter: eq('status', 'open'), limit: 200 }).catch(() => ({ data: [] }));
+      const services = [
+        { name: 'Probe engine', status: engine.scheduledCount() > 0 ? 'up' : 'unknown', detail: `${engine.scheduledCount()} monitors scheduled` },
+        { name: 'Storage plane', status: storeOk ? 'up' : 'down', detail: store.__provider ?? 'unknown' },
+        { name: 'Incident pipeline', status: (openIncs ?? []).length > 0 ? 'degraded' : 'up', detail: `${(openIncs ?? []).length} open incidents platform-wide` },
+      ];
+      const overall = services.some((s) => s.status === 'down') ? 'outage' : services.some((s) => s.status === 'degraded') ? 'degraded' : 'operational';
+      return json(res, 200, { overall, services, at: new Date().toISOString() });
+    }
+    if (p === '/billing/webhook' && req.method === 'POST') return await handleBillingWebhook(req, res);
+    if (p === '/billing/return' && req.method === 'GET') return html(res, 200, ui.billingReturnHtml(APP_CSS, MKT_JS));
+
+    // ── platform admin surface (separate auth area: /admin pages + /api/admin) ──
+    if (p === '/admin' || p.startsWith('/admin/') || p.startsWith('/api/admin/')) return await handleAdminSurface(req, res, url, ip);
 
     // ── SSE realtime (session auth) ──
     if (p === '/api/rt' && req.method === 'GET') {
@@ -305,7 +421,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ── HTML surfaces ──
-    if (p === '/' || p === '/index.html') return html(res, 200, ui.appHtml(APP_CSS, APP_JS));
+    if (p === '/' || p === '/index.html') return html(res, 200, ui.marketingHtml(APP_CSS, MKT_JS));
+    if (p === '/app' || p === '/app/' || p === '/index.html') return html(res, 200, ui.appHtml(APP_CSS, APP_JS));
     if (p === '/kiosk') return html(res, 200, ui.kioskHtml(APP_CSS, KIOSK_JS));
     return html(res, 404, ui.notFoundHtml(APP_CSS));
   } catch (e) {
@@ -324,12 +441,18 @@ async function handleAuthRoutes(req, res, url, ip) {
 
   if (path === '/auth/signup' && req.method === 'POST') {
     if (!authRateLimit(`signup:${ip}`, 5, 3600000)) return err(res, 429, 'RATE_LIMITED', 'too many signups from this address; try later');
+    const flags = (await platformSettings()).flags ?? {};
+    if (flags.signupEnabled === false) return err(res, 403, 'SIGNUP_DISABLED', 'new signups are temporarily closed by the platform operator');
     const { orgName, name, email, password } = b;
     if (!String(orgName ?? '').trim()) return err(res, 400, 'VALIDATION', 'orgName is required');
-    const { org, user } = await auth.createOrgWithOwner({ orgName, name, email, password });
+    // G2: every new org starts pending — the platform admin approves it before
+    // the org can use the platform (sessions are issued so the pending state
+    // can be watched honestly from the UI).
+    const { org, user } = await auth.createOrgWithOwner({ orgName, name, email, password, approval: 'pending' });
     const { token } = await auth.createSession(user, { ua: req.headers['user-agent'] ?? '', ip });
     setSessionCookie(res, token, req);
-    return json(res, 201, { user: publicUser(user), org: { id: org.id, name: org.name } });
+    await audit(null, { id: null, email: 'platform-watcher' }, 'platform.org_signup', 'org', org.id, { orgName: org.name, email }).catch(() => {});
+    return json(res, 201, { user: publicUser(user), org: { id: org.id, name: org.name, approval: org.approval ?? 'pending' } });
   }
 
   if (path === '/auth/login' && req.method === 'POST') {
@@ -346,12 +469,16 @@ async function handleAuthRoutes(req, res, url, ip) {
         return err(res, 401, 'BAD_OTP', 'invalid two-factor code');
       }
     }
+    if (user.status === 'suspended') return err(res, 403, 'USER_SUSPENDED', 'this account is suspended by the platform operator');
+    const orgCheck = await store.get('orgs', user.orgId).catch(() => null);
+    if (orgCheck?.approval === 'suspended') return err(res, 403, 'ORG_SUSPENDED', 'this organization is suspended by the platform operator');
+    if (orgCheck?.approval === 'rejected') return err(res, 403, 'ORG_REJECTED', 'this organization was not approved — contact the platform operator');
     const { token } = await auth.createSession(user, { ua: req.headers['user-agent'] ?? '', ip });
     await store.update('users', user.id, { lastLoginAt: new Date().toISOString() }).catch(() => {});
     setSessionCookie(res, token, req);
     await audit(user.orgId, user, 'auth.login', 'user', user.id, { ip: ip.slice(0, 60) });
     const org = await store.get('orgs', user.orgId);
-    return json(res, 200, { user: publicUser(user), org: org ? { id: org.id, name: org.name } : null });
+    return json(res, 200, { user: publicUser(user), org: org ? { id: org.id, name: org.name, approval: org.approval ?? 'active' } : null });
   }
 
   if (path === '/auth/logout' && req.method === 'POST') {
@@ -371,9 +498,23 @@ async function handleAuthRoutes(req, res, url, ip) {
 
   if (path === '/auth/me' && req.method === 'GET') {
     const engineStats = { scheduled: engine.scheduledCount(), concurrency: PROBE_CONCURRENCY };
+    const orgDoc = s.org ?? (await store.get('orgs', user.orgId).catch(() => null));
+    const settings = await platformSettings();
+    let billing = null;
+    try {
+      const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', String(user.orgId)), limit: 5 });
+      const active = (subs ?? []).find((x) => x.status === 'active') ?? (subs ?? []).find((x) => x.status === 'past_due') ?? null;
+      if (active) {
+        const plan = await store.get('plans', active.planId).catch(() => null);
+        billing = { subscriptionId: active.id, status: active.status, planId: active.planId, planName: plan?.name ?? active.planName ?? null, periodEnd: active.periodEnd ?? null, autoRenew: active.autoRenew !== false };
+      }
+    } catch { /* billing summary is best-effort */ }
     return json(res, 200, {
       user: publicUser(user),
-      org: s.org ? { id: s.org.id, name: s.org.name } : null,
+      org: orgDoc ? { id: orgDoc.id, name: orgDoc.name, approval: orgDoc.approval ?? 'active', approvedAt: orgDoc.approvedAt ?? null, onboarded: orgDoc.onboarded === true, plan: orgDoc.plan ?? null } : null,
+      billing,
+      broadcast: settings.broadcast ?? null,
+      flags: { signupEnabled: settings.flags?.signupEnabled !== false },
       store: { provider: store.__provider ?? 'unknown', memory: store.__memory === true },
       server: { version: VERSION, uptimeSec: Math.round((Date.now() - startedAt) / 1000), engine: engineStats },
     });
@@ -446,6 +587,14 @@ async function handleApi(req, res, url, ctx) {
   const method = req.method;
   const admin = roleAtLeast(user.role, 'admin');
 
+  // G2 approval gate: pending/suspended/rejected orgs cannot use the platform.
+  // Legacy orgs (created before approval existed) are treated as active.
+  const orgDoc = org ?? (await store.get('orgs', orgId).catch(() => null));
+  if ((orgDoc?.approval ?? 'active') !== 'active') {
+    return err(res, 403, 'ORG_NOT_ACTIVE', `organization is ${orgDoc?.approval ?? 'unknown'} — awaiting platform admin approval`);
+  }
+  if (user.status === 'suspended') return err(res, 403, 'USER_SUSPENDED', 'this account is suspended by the platform operator');
+
   // ── monitors ──
   if (p === '/api/monitors' && method === 'GET') {
     const group = url.searchParams.get('group');
@@ -462,11 +611,12 @@ async function handleApi(req, res, url, ctx) {
 
   if (p === '/api/monitors' && method === 'POST') {
     if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to create monitors');
+    const quota = await checkMonitorQuota(store, orgDoc).catch(() => ({ ok: true }));
+    if (!quota.ok) return err(res, 402, quota.code ?? 'PLAN_LIMIT', quota.error ?? 'plan monitor limit reached — upgrade your subscription');
     const v = validateMonitor(await readBody(req), { partial: false });
     if (!v.ok) return err(res, 400, 'VALIDATION', v.errors.join('; '));
     const now = new Date().toISOString();
-    const doc = { ...v.value, orgId, createdAt: now, updatedAt: now, lastOk: null, lastLatencyMs: null, lastError: null, lastAt: null, lastStatus: null, ssl: null, heartbeatLastAt: null };
-    const saved = await store.insert('monitors', doc);
+    const saved = await store.insert('monitors', { ...v.value, orgId, createdAt: now, updatedAt: now, lastOk: null, lastLatencyMs: null, lastError: null, lastAt: null, lastStatus: null, ssl: null, heartbeatLastAt: null });
     engine.setMonitor(saved);
     await audit(orgId, user, 'monitor.created', 'monitor', saved.id, { name: saved.name, type: saved.type });
     return json(res, 201, publicMonitor(saved, user, engine.getRing(saved.id), null));
@@ -711,6 +861,187 @@ async function handleApi(req, res, url, ctx) {
     return json(res, 200, { ok: true });
   }
 
+  // ── org self-service (onboarding + profile) ──
+  if (p === '/api/org' && (method === 'PATCH' || method === 'PUT')) {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to update the organization');
+    const v = await readBody(req);
+    const patch = { updatedAt: new Date().toISOString() };
+    if (typeof v.name === 'string' && v.name.trim()) patch.name = String(v.name).trim().slice(0, 120);
+    if (v.onboarded === true) patch.onboarded = true;
+    const updated = await store.update('orgs', orgId, patch);
+    await audit(orgId, user, 'org.updated', 'org', orgId, { fields: Object.keys(patch) });
+    return json(res, 200, { ok: true, org: { id: orgId, name: updated?.name, onboarded: updated?.onboarded === true } });
+  }
+
+  // ── team management (G7) ──
+  if (p === '/api/team' && method === 'GET') {
+    const { data } = await store.list('users', { filter: eq('orgId', orgId), limit: 200 });
+    return json(res, 200, { data: (data ?? []).map(publicUser) });
+  }
+  if (p === '/api/team' && method === 'POST') {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to invite teammates');
+    const v = validateTeamInvite(await readBody(req));
+    if (!v.ok) return err(res, 400, 'VALIDATION', v.errors.join('; '));
+    const created = await auth.createUser({ orgId, email: v.value.email, password: v.value.password, name: v.value.name, role: v.value.role });
+    await audit(orgId, user, 'team.member_added', 'user', created.id, { email: v.value.email, role: v.value.role });
+    return json(res, 201, publicUser(created));
+  }
+  const teamMatch = /^\/api\/team\/([^/]+)$/.exec(p);
+  if (teamMatch) {
+    const id = decodeURIComponent(teamMatch[1]);
+    const target = await store.get('users', id);
+    if (!target || String(target.orgId) !== orgId) return err(res, 404, 'NOT_FOUND', 'team member not found');
+    if (method === 'PATCH') {
+      if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to change roles');
+      const v = await readBody(req);
+      const role = String(v.role ?? '').toLowerCase();
+      if (!['viewer', 'admin'].includes(role)) return err(res, 400, 'VALIDATION', 'role must be viewer or admin');
+      if (String(target.id) === String(user.id)) return err(res, 400, 'VALIDATION', 'cannot change your own role');
+      if (target.role === 'owner') return err(res, 400, 'VALIDATION', 'the owner role cannot be changed here');
+      const updated = await store.update('users', id, { role, updatedAt: new Date().toISOString() });
+      await audit(orgId, user, 'team.role_changed', 'user', id, { role });
+      return json(res, 200, publicUser(updated));
+    }
+    if (method === 'DELETE') {
+      if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to remove teammates');
+      if (String(target.id) === String(user.id)) return err(res, 400, 'VALIDATION', 'cannot remove yourself');
+      if (target.role === 'owner') return err(res, 400, 'VALIDATION', 'the owner cannot be removed');
+      const { data: sess } = await store.list('sessions', { filter: and(eq('userId', String(id)), eq('revoked', false)), limit: 100 });
+      for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true, revokedAt: new Date().toISOString() }).catch(() => {});
+      await store.delete('users', id);
+      await audit(orgId, user, 'team.member_removed', 'user', id, { email: target.email });
+      return json(res, 200, { ok: true });
+    }
+  }
+
+  // ── incident updates + post-mortems (G4) ──
+  const incUpdMatch = /^\/api\/incidents\/([^/]+)\/updates$/.exec(p);
+  if (incUpdMatch && method === 'POST') {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to post incident updates');
+    const v = validateIncidentUpdate(await readBody(req));
+    if (!v.ok) return err(res, 400, 'VALIDATION', v.errors.join('; '));
+    const updated = await incidents.addUpdate(decodeURIComponent(incUpdMatch[1]), v.value, user);
+    await audit(orgId, user, 'incident.update_posted', 'incident', updated.id, { status: v.value.status });
+    return json(res, 200, updated);
+  }
+  const pmMatch = /^\/api\/incidents\/([^/]+)\/postmortem$/.exec(p);
+  if (pmMatch && (method === 'PATCH' || method === 'PUT')) {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to write post-mortems');
+    const incId = decodeURIComponent(pmMatch[1]);
+    const inc = await store.get('incidents', incId);
+    if (!inc || String(inc.orgId) !== orgId) return err(res, 404, 'NOT_FOUND', 'incident not found');
+    const v = validatePostMortem(await readBody(req));
+    if (!v.ok) return err(res, 400, 'VALIDATION', v.errors.join('; '));
+    const pm = { ...v.value, author: user.email, at: new Date().toISOString() };
+    const updated = await store.update('incidents', incId, { postMortem: pm });
+    await audit(orgId, user, 'incident.postmortem_saved', 'incident', incId, { summary: v.value.summary });
+    return json(res, 200, updated);
+  }
+
+  // ── billing: subscription, checkout, invoices (G3) ──
+  if (p === '/api/billing' && method === 'GET') {
+    const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', orgId), limit: 10 });
+    const current = (subs ?? []).find((x) => x.status === 'active') ?? (subs ?? []).find((x) => x.status === 'past_due') ?? (subs ?? []).sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0] ?? null;
+    const plan = current ? await store.get('plans', current.planId).catch(() => null) : null;
+    const { data: invs } = await store.list('invoices', { filter: eq('orgId', orgId), sort: 'number:desc', limit: 50 });
+    const { data: allPlans } = await store.list('plans', { limit: 50 });
+    return json(res, 200, {
+      subscription: current ? { ...current, customerEmail: current.customerEmail ?? user.email } : null,
+      plan: plan ?? null,
+      plans: (allPlans ?? []).filter((x) => x.enabled !== false).sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99)),
+      invoices: (invs ?? []).map(({ customer, ...rest }) => rest),
+      provider: billingProvider(log).name,
+      billingConfigured: Boolean(process.env.FLW_SECRET_KEY),
+    });
+  }
+  if (p === '/api/billing/checkout' && method === 'POST') {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to manage billing');
+    const v = await readBody(req);
+    const plan = await store.get('plans', String(v.planId ?? ''));
+    if (!plan || plan.enabled === false) return err(res, 404, 'NOT_FOUND', 'plan not found');
+    const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', orgId), limit: 10 });
+    const current = (subs ?? []).find((x) => x.status === 'active');
+    if (current && String(current.planId) === String(plan.id) && current.periodEnd && Date.parse(current.periodEnd) > Date.now() + 86400000) {
+      return err(res, 400, 'ALREADY_SUBSCRIBED', `already on ${plan.name} until ${current.periodEnd}`);
+    }
+    const now = new Date().toISOString();
+    const win = current?.periodEnd && Date.parse(current.periodEnd) > Date.now() ? periodWindow(current.periodEnd) : periodWindow(null);
+    if (Number(plan.priceMonthly) === 0) {
+      // Free tier: activate immediately, honest zero-cost invoice record.
+      const inv = await store.insert('invoices', {
+        orgId, number: await nextInvoiceNumber(store), planId: plan.id, planName: plan.name,
+        amount: 0, currency: plan.currency ?? 'USD', status: 'paid', provider: 'none',
+        txRef: `free-${Date.now()}`, createdAt: now, paidAt: now, ...win, customerEmail: user.email,
+      });
+      const sub = current
+        ? await store.update('subscriptions', current.id, { planId: plan.id, planName: plan.name, status: 'active', amount: 0, currency: plan.currency ?? 'USD', ...win, autoRenew: false, updatedAt: now })
+        : await store.insert('subscriptions', { orgId, planId: plan.id, planName: plan.name, status: 'active', amount: 0, currency: plan.currency ?? 'USD', ...win, autoRenew: false, customerEmail: user.email, createdAt: now, updatedAt: now });
+      await store.update('orgs', orgId, { plan: plan.id, updatedAt: now }).catch(() => {});
+      await audit(orgId, user, 'billing.activated_free', 'subscription', sub.id, { plan: plan.name, invoice: inv.number });
+      return json(res, 200, { ok: true, activated: true, subscription: sub, invoice: inv });
+    }
+    const invoice = await store.insert('invoices', {
+      orgId, number: await nextInvoiceNumber(store), planId: plan.id, planName: plan.name,
+      amount: plan.priceMonthly, currency: plan.currency ?? 'USD', status: 'due', provider: billingProvider(log).name,
+      txRef: `inv_${plan.id}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`, createdAt: now,
+      periodStart: win.periodStart, periodEnd: win.periodEnd, customerEmail: user.email,
+    });
+    const provider = billingProvider(log);
+    const origin = process.env.UPTIME_PUBLIC_BASE_URL?.replace(/\/$/, '') || `${req.headers['x-forwarded-proto'] === 'http' ? 'http' : 'https'}://${req.headers.host ?? ''}`;
+    const pay = await provider.createPayment({
+      txRef: invoice.txRef, amount: invoice.amount, currency: invoice.currency,
+      redirectUrl: `${origin}/billing/return`, customer: { email: invoice.customerEmail, name: orgDoc?.name ?? orgId },
+      title: `Uptime Monitor — ${plan.name}`, description: `Monthly subscription (${plan.name})`,
+    });
+    if (!pay.ok) {
+      await store.update('invoices', invoice.id, { status: 'failed', error: pay.error, updatedAt: now });
+      await audit(orgId, user, 'billing.checkout_failed', 'invoice', invoice.id, { error: pay.error });
+      return err(res, 502, 'GATEWAY_ERROR', pay.error ?? 'payment gateway did not return a checkout link');
+    }
+    await store.update('invoices', invoice.id, { link: pay.link, updatedAt: now });
+    await audit(orgId, user, 'billing.checkout_started', 'invoice', invoice.id, { plan: plan.name, number: invoice.number });
+    return json(res, 200, { ok: true, link: pay.link, invoice: { id: invoice.id, number: invoice.number, amount: invoice.amount, currency: invoice.currency } });
+  }
+  if (p === '/api/billing/cancel' && method === 'POST') {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to manage billing');
+    const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', orgId), limit: 10 });
+    const current = (subs ?? []).find((x) => x.status === 'active');
+    if (!current) return err(res, 400, 'NO_SUBSCRIPTION', 'no active subscription to cancel');
+    const updated = await store.update('subscriptions', current.id, { autoRenew: false, cancelledAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    await audit(orgId, user, 'billing.cancelled', 'subscription', current.id, { note: 'auto-renew disabled; service continues until period end' });
+    return json(res, 200, { ok: true, subscription: updated });
+  }
+
+  // ── data export (G8) ──
+  if (p.startsWith('/api/export/') && method === 'GET') {
+    const kind = p.slice('/api/export/'.length);
+    const csvHeaders = { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="uptime-${kind.replace(/[^a-z]/gi, '-')}-${new Date().toISOString().slice(0, 10)}.csv"` };
+    const csvOf = (rows, cols) => [cols.join(','), ...rows.map((r) => cols.map((c) => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(','))].join('\n');
+    if (kind === 'monitors.csv') {
+      const { data } = await store.list('monitors', { filter: eq('orgId', orgId), limit: 1000 });
+      const rows = (data ?? []).map((m) => ({ id: m.id, name: m.name, type: m.type, target: m.url ?? (m.host ? `${m.host}:${m.port ?? ''}` : ''), intervalSec: m.intervalSec, paused: m.paused === true, lastOk: m.lastOk, uptime24h: m.uptime24h ?? '', createdAt: m.createdAt }));
+      return raw(res, 200, csvOf(rows, ['id', 'name', 'type', 'target', 'intervalSec', 'paused', 'lastOk', 'uptime24h', 'createdAt']), { ...csvHeaders, 'content-type': 'text/csv; charset=utf-8' });
+    }
+    if (kind === 'incidents.csv') {
+      const { data } = await store.list('incidents', { filter: eq('orgId', orgId), sort: 'openedAt:desc', limit: 1000 });
+      const rows = (data ?? []).map((i) => ({ id: i.id, monitorName: i.monitorName, status: i.status, openedAt: i.openedAt, resolvedAt: i.resolvedAt ?? '', durationSec: i.durationSec ?? '', cause: i.cause ?? '', flapCount: i.flapCount ?? 0 }));
+      return raw(res, 200, csvOf(rows, ['id', 'monitorName', 'status', 'openedAt', 'resolvedAt', 'durationSec', 'cause', 'flapCount']), { ...csvHeaders, 'content-type': 'text/csv; charset=utf-8' });
+    }
+    if (kind === 'incidents.json') {
+      const { data } = await store.list('incidents', { filter: eq('orgId', orgId), sort: 'openedAt:desc', limit: 1000 });
+      return json(res, 200, { exportedAt: new Date().toISOString(), orgId, data: data ?? [] }, { 'content-disposition': `attachment; filename="uptime-incidents-${new Date().toISOString().slice(0, 10)}.json"` });
+    }
+    const probesMatch = /^monitors\/([^/]+)\/probes\.csv$/.exec(kind);
+    if (probesMatch) {
+      const m = await orgMonitor(ctx, decodeURIComponent(probesMatch[1]));
+      if (!m) return err(res, 404, 'NOT_FOUND', 'monitor not found');
+      const samples = await (store.slaSamples ? store.slaSamples(String(m.id), new Date(Date.now() - 90 * 86400000).toISOString(), 20000) : []);
+      const csv = ['at,ok,latencyMs,error', ...samples.map((s) => `${s.at},${s.ok},${s.latencyMs ?? ''},"${String(s.error ?? '').replace(/"/g, '""')}"`)].join('\n');
+      return raw(res, 200, csv, { ...csvHeaders, 'content-disposition': `attachment; filename="uptime-probes-${m.name.replace(/[^a-z0-9]+/gi, '-')}.csv"` });
+    }
+    return err(res, 404, 'NOT_FOUND', 'unknown export kind');
+  }
+
   return err(res, 404, 'NOT_FOUND', 'route not found');
 }
 
@@ -823,90 +1154,54 @@ async function handleV1(req, res, url) {
   }
 }
 
-// ── public status page surface ────────────────────────────────────────────────
-async function statusPagePayload(slug, orgIdFilter = null) {
-  const { data: pages } = await store.list('status_pages', { filter: eq('slug', String(slug)), limit: 1 });
-  const page = pages?.[0];
-  if (!page) return null;
-  if (orgIdFilter && String(page.orgId) !== String(orgIdFilter)) return null;
-  const { data: mons } = await store.list('monitors', { filter: eq('orgId', String(page.orgId)), limit: 500 });
-  const ids = new Set((page.monitorIds ?? []).map(String));
-  const selected = (mons ?? []).filter((mo) => ids.size === 0 ? true : ids.has(String(mo.id)));
-  const monitors = selected.map((mo) => {
-    const ring = engine.getRing(mo.id).slice(-30);
-    const status = mo.paused === true || mo.enabled === false ? 'paused' : (mo.lastOk === true ? 'up' : mo.lastOk === false ? 'down' : 'unknown');
-    return {
-      id: mo.id, name: mo.name, type: mo.type, groupName: mo.groupName ?? '', status,
-      lastLatencyMs: mo.lastLatencyMs ?? null, lastAt: mo.lastAt ?? null,
-      buckets: ring.map((r) => (r.ok ? 'up' : 'down')),
-    };
-  });
-  const active = monitors.filter((x) => x.status !== 'paused');
-  const overall = active.length === 0 ? 'unknown' : active.some((x) => x.status === 'down') ? 'outage' : active.every((x) => x.status === 'up') ? 'operational' : 'degraded';
-  return {
-    page: { name: page.name, slug: page.slug, message: page.customMessage ?? '' },
-    overall, monitors, at: new Date().toISOString(),
-  };
-}
-
-async function handleStatusPage(req, res, url) {
-  const rest = url.pathname.slice('/status/'.length);
-  const [slug, sub] = rest.split('/');
-  if (!slug) return html(res, 404, ui.notFoundHtml(APP_CSS));
-  if (sub === 'api' && req.method === 'GET') {
-    const payload = await statusPagePayload(decodeURIComponent(slug));
-    if (!payload) return err(res, 404, 'NOT_FOUND', 'status page not found');
-    return json(res, 200, payload);
-  }
-  if (sub === 'rt' && req.method === 'GET') {
-    const payload = await statusPagePayload(decodeURIComponent(slug));
-    if (!payload) return err(res, 404, 'NOT_FOUND', 'status page not found');
-    sseInit(res);
-    const client = { res, orgId: String(payload.page.orgId ?? ''), slug: decodeURIComponent(slug), monitorIds: payload.monitors.map((x) => x.id), hb: null };
-    hub.add(client);
-    sseSend(res, 'snapshot', payload);
-    client.hb = setInterval(() => { try { res.write(':hb\n\n'); } catch { hub.remove(client); } }, 15000);
-    req.on('close', () => hub.remove(client));
-    return undefined;
-  }
-  if (!sub && req.method === 'GET') {
-    const payload = await statusPagePayload(decodeURIComponent(slug));
-    if (!payload) return html(res, 404, ui.notFoundHtml(APP_CSS));
-    return html(res, 200, ui.statusPageHtml(APP_CSS, STATUS_JS));
-  }
-  return err(res, 404, 'NOT_FOUND', 'route not found');
-}
-
-// ── badge SVG ─────────────────────────────────────────────────────────────────
-async function handleBadge(req, res, monitorId) {
+// ── badge SVG (G6): sizes sm/md/lg, styles flat/rounded/plastic, cache-safe ─────
+const BADGE_COLORS = { up: '#16a34a', down: '#dc2626', paused: '#64748b', unknown: '#64748b' };
+async function handleBadge(req, res, monitorId, url) {
+  const q = url.searchParams;
+  const style = ['flat', 'rounded', 'plastic'].includes(q.get('style')) ? q.get('style') : 'rounded';
+  const size = ['sm', 'md', 'lg'].includes(q.get('size')) ? q.get('size') : 'md';
+  const labelOverride = q.get('label');
   const m = await store.get('monitors', monitorId);
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  let label = 'monitor', value = 'unknown', color = '#64748b';
+  let label = 'monitor', value = 'unknown', color = '#64748b', state = 'unknown';
   if (!m) { label = 'uptime'; value = 'not found'; }
   else {
-    label = m.name;
-    if (m.paused === true || m.enabled === false) { value = 'paused'; color = '#64748b'; }
-    else if (m.lastOk === true) { value = 'up'; color = '#16a34a'; }
-    else if (m.lastOk === false) { value = 'down'; color = '#dc2626'; }
+    label = labelOverride ? String(labelOverride).slice(0, 24) : m.name;
+    if (m.paused === true || m.enabled === false) { value = 'paused'; color = BADGE_COLORS.paused; state = 'paused'; }
+    else if (m.lastOk === true) { value = 'up'; color = BADGE_COLORS.up; state = 'up'; }
+    else if (m.lastOk === false) { value = 'down'; color = BADGE_COLORS.down; state = 'down'; }
     const stats = await stats24h(m.orgId).catch(() => new Map());
     const s = stats.get(String(m.id));
     if (s && s.total) value += ` ${Math.round((s.ok / s.total) * 1000) / 10}%`;
     label = label.slice(0, 24);
   }
-  const labelW = 8 + label.length * 6.4;
-  const valueW = 8 + value.length * 6.4;
-  const width = Math.ceil(labelW + valueW);
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="20" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
-    `<linearGradient id="s" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient>` +
-    `<clipPath id="r"><rect width="${width}" height="20" rx="3" fill="#fff"/></clipPath>` +
-    `<g clip-path="url(#r)"><rect width="${labelW}" height="20" fill="#14532d"/><rect x="${labelW}" width="${valueW}" height="20" fill="${color}"/><rect width="${width}" height="20" fill="url(#s)"/></g>` +
-    `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">` +
-    `<text x="${labelW / 2}" y="14">${esc(label)}</text><text x="${labelW + valueW / 2}" y="14">${esc(value)}</text></g></svg>`;
-  res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=60', 'x-content-type-options': 'nosniff' });
+  const dims = { sm: { h: 18, fs: 10, ch: 5.6, pad: 6, rx: 2 }, md: { h: 20, fs: 11, ch: 6.4, pad: 8, rx: 3 }, lg: { h: 30, fs: 15, ch: 8.6, pad: 12, rx: 5 } }[size];
+  const labelW = Math.ceil(dims.pad + label.length * dims.ch);
+  const valueW = Math.ceil(dims.pad + value.length * dims.ch);
+  const width = labelW + valueW;
+  const radius = style === 'flat' ? 0 : dims.rx;
+  const gradient = style === 'flat'
+    ? ''
+    : `<linearGradient id="g" x2="0" y2="100%"><stop offset="0" stop-color="#fff" stop-opacity=".18"/><stop offset="1" stop-opacity=".06"/></linearGradient>`;
+  const gloss = style === 'plastic'
+    ? `<rect x="0.5" y="0.5" width="${width - 1}" height="${dims.h - 1}" rx="${radius}" fill="none" stroke="rgba(0,0,0,.35)"/>`
+    : '';
+  const overlay = style === 'flat' ? '' : `<rect width="${width}" height="${dims.h}" rx="${radius}" fill="url(#g)"/>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${dims.h}" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
+    gradient +
+    `<clipPath id="r"><rect width="${width}" height="${dims.h}" rx="${radius}"/></clipPath>` +
+    `<g clip-path="url(#r)"><rect width="${labelW}" height="${dims.h}" fill="#14532d"/><rect x="${labelW}" width="${valueW}" height="${dims.h}" fill="${color}"/>${overlay}</g>` +
+    gloss +
+    `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="600">` +
+    `<text x="${labelW / 2}" y="${(dims.h / 2 + dims.fs * 0.36).toFixed(1)}">${esc(label)}</text><text x="${labelW + valueW / 2}" y="${(dims.h / 2 + dims.fs * 0.36).toFixed(1)}">${esc(value)}</text></g></svg>`;
+  // cache-safe: bounded max-age + honest ETag over exactly the rendered state
+  const etag = `W/"${sha256hex(`${monitorId}|${state}|${value}|${style}|${size}|${labelOverride ?? ''}`).slice(0, 20)}"`;
+  if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag }); return res.end(); }
+  res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=60, stale-while-revalidate=300', etag, 'x-content-type-options': 'nosniff' });
   res.end(svg);
 }
 
-// ── heartbeat inbound (dead-man switch) ───────────────────────────────────────
+// ── heartbeat inbound (dead-man switch) ─────────────────────────────────────
 async function handleHeartbeat(req, res, token) {
   if (req.method !== 'POST' && req.method !== 'GET') return err(res, 405, 'METHOD_NOT_ALLOWED', 'POST the heartbeat to this URL');
   const { data } = await store.list('monitors', { filter: and(eq('heartbeatToken', String(token)), eq('type', 'heartbeat')), limit: 1 });
@@ -925,6 +1220,116 @@ async function handleHeartbeat(req, res, token) {
   return json(res, 202, { ok: true, at, monitor: m.name });
 }
 
+// ── public status page surface (G5: 90-day bars, incident timeline, maintenance, subscribers) ──
+const statusCache = new Map(); // slug -> { at, payload }
+async function statusPagePayload(slug, orgIdFilter = null) {
+  const key = String(slug);
+  // page existence is ALWAYS checked fresh (a deleted page must stop serving
+  // immediately); the cache only covers the heavier payload assembly below.
+  const { data: pages } = await store.list('status_pages', { filter: eq('slug', String(slug)), limit: 1 });
+  const page = pages?.[0];
+  if (!page) { statusCache.delete(key); return null; }
+  if (orgIdFilter && String(page.orgId) !== String(orgIdFilter)) return null;
+  const c = statusCache.get(key);
+  if (c && Date.now() - c.at < 15000 && c.updatedAt === String(page.updatedAt ?? '')) return c.payload;
+  const orgIdStr = String(page.orgId);
+  const { data: mons } = await store.list('monitors', { filter: eq('orgId', orgIdStr), limit: 500 });
+  const ids = new Set((page.monitorIds ?? []).map(String));
+  const selected = (mons ?? []).filter((mo) => ids.size === 0 ? true : ids.has(String(mo.id)));
+  const since90 = new Date(Date.now() - 90 * 86400000).toISOString();
+  const { data: allIncidents } = await store.list('incidents', { filter: eq('orgId', orgIdStr), sort: 'openedAt:desc', limit: 100 }).catch(() => ({ data: [] }));
+  const { data: windows } = await store.list('maintenance_windows', { filter: eq('orgId', orgIdStr), limit: 100 }).catch(() => ({ data: [] }));
+  const selectedIds = new Set(selected.map((mo) => String(mo.id)));
+  const incidents = (allIncidents ?? [])
+    .filter((i) => selectedIds.has(String(i.monitorId)))
+    .filter((i) => Date.parse(i.openedAt ?? 0) > Date.now() - 30 * 86400000)
+    .slice(0, 40)
+    .map((i) => ({
+      id: i.id, monitorId: i.monitorId, monitorName: i.monitorName, status: i.status,
+      openedAt: i.openedAt, resolvedAt: i.resolvedAt ?? null, durationSec: i.durationSec ?? null,
+      summary: i.summary ?? '', cause: i.cause ?? '', flapCount: i.flapCount ?? 0,
+      updates: (Array.isArray(i.updates) ? i.updates : []).slice(-20),
+      postMortem: i.postMortem ? { summary: i.postMortem.summary ?? '', rootCause: i.postMortem.rootCause ?? '', remediation: i.postMortem.remediation ?? '' } : null,
+    }));
+  const nowMs = Date.now();
+  const maintenance = (windows ?? []).filter((w) => {
+    const rel = Array.isArray(w.monitorIds) && w.monitorIds.length ? w.monitorIds.some((x) => selectedIds.has(String(x))) : true;
+    if (!rel) return false;
+    if (w.kind === 'once') return w.endAt ? Date.parse(w.endAt) > nowMs - 7 * 86400000 : true;
+    return true; // recurring weekly windows always relevant
+  }).slice(0, 20).map((w) => ({ id: w.id, name: w.name, kind: w.kind ?? 'weekly', dayOfWeek: w.dayOfWeek ?? null, startHHMM: w.startHHMM ?? null, endHHMM: w.endHHMM ?? null, startAt: w.startAt ?? null, endAt: w.endAt ?? null, note: w.note ?? '' }));
+  const monitors = [];
+  for (const mo of selected) {
+    const ring = engine.getRing(mo.id).slice(-30);
+    const status = mo.paused === true || mo.enabled === false ? 'paused' : (mo.lastOk === true ? 'up' : mo.lastOk === false ? 'down' : 'unknown');
+    let perDay90 = [];
+    try {
+      const sla = await slaFor(mo, 90);
+      perDay90 = (sla.perDay ?? []).map((d) => ({ date: d.date, uptimePct: d.uptimePct }));
+    } catch { /* honest empty bars */ }
+    monitors.push({
+      id: mo.id, name: mo.name, type: mo.type, groupName: mo.groupName ?? '', status,
+      lastLatencyMs: mo.lastLatencyMs ?? null, lastAt: mo.lastAt ?? null,
+      buckets: ring.map((r) => (r.ok ? 'up' : 'down')),
+      perDay90,
+    });
+  }
+  const active = monitors.filter((x) => x.status !== 'paused');
+  const overall = active.length === 0 ? 'unknown' : active.some((x) => x.status === 'down') ? 'outage' : active.every((x) => x.status === 'up') ? 'operational' : 'degraded';
+  const payload = {
+    page: { name: page.name, slug: page.slug, message: page.customMessage ?? '', orgName: (await store.get('orgs', orgIdStr).catch(() => null))?.name ?? '' },
+    overall, monitors, incidents, maintenance, at: new Date().toISOString(),
+  };
+  statusCache.set(key, { at: Date.now(), updatedAt: String(page.updatedAt ?? ''), payload });
+  if (statusCache.size > 50) statusCache.delete(statusCache.keys().next().value);
+  return payload;
+}
+
+async function handleStatusPage(req, res, url) {
+  const rest = url.pathname.slice('/status/'.length);
+  const [slug, sub] = rest.split('/');
+  if (!slug) return html(res, 404, ui.notFoundHtml(APP_CSS));
+  if (sub === 'api' && req.method === 'GET') {
+    const payload = await statusPagePayload(decodeURIComponent(slug));
+    if (!payload) return err(res, 404, 'NOT_FOUND', 'status page not found');
+    return json(res, 200, payload);
+  }
+  if (sub === 'subscribe' && req.method === 'POST') {
+    const payload = await statusPagePayload(decodeURIComponent(slug));
+    if (!payload) return err(res, 404, 'NOT_FOUND', 'status page not found');
+    let body = {};
+    try { body = await readBody(req, 4096); } catch { return err(res, 400, 'BAD_JSON', 'request body must be valid JSON'); }
+    const v = validateSubscriber(body);
+    if (!v.ok) return err(res, 400, 'VALIDATION', v.errors.join('; '));
+    const orgIdStr = String(payload.page.orgId ?? '');
+    const page = (await store.list('status_pages', { filter: eq('slug', String(slug)), limit: 1 })).data?.[0];
+    const { data: existing } = await store.list('status_subscribers', { filter: and(eq('slug', String(slug)), eq('email', v.value.email)), limit: 1 });
+    if (existing?.length) return json(res, 200, { ok: true, already: true });
+    await store.insert('status_subscribers', {
+      orgId: orgIdStr || String(page?.orgId ?? ''), slug: String(slug), email: v.value.email,
+      confirmedAt: null, createdAt: new Date().toISOString(),
+    });
+    return json(res, 201, { ok: true, message: 'subscribed — you will receive status updates for this page' });
+  }
+  if (sub === 'rt' && req.method === 'GET') {
+    const payload = await statusPagePayload(decodeURIComponent(slug));
+    if (!payload) return err(res, 404, 'NOT_FOUND', 'status page not found');
+    sseInit(res);
+    const client = { res, orgId: '', slug: decodeURIComponent(slug), monitorIds: payload.monitors.map((x) => x.id), hb: null };
+    hub.add(client);
+    sseSend(res, 'snapshot', payload);
+    client.hb = setInterval(() => { try { res.write(':hb\n\n'); } catch { hub.remove(client); } }, 15000);
+    req.on('close', () => hub.remove(client));
+    return undefined;
+  }
+  if (!sub && req.method === 'GET') {
+    const payload = await statusPagePayload(decodeURIComponent(slug));
+    if (!payload) return html(res, 404, ui.notFoundHtml(APP_CSS));
+    return html(res, 200, ui.statusPageHtml(APP_CSS, STATUS_JS));
+  }
+  return err(res, 404, 'NOT_FOUND', 'route not found');
+}
+
 // ── /echo debug endpoint (used by the smoke test and webhook integration) ─────
 async function handleEcho(req, res) {
   const chunks = [];
@@ -935,6 +1340,287 @@ async function handleEcho(req, res) {
     headers: Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(',') : String(v)])),
     body: raw.slice(0, 4096),
   });
+}
+
+// ── platform admin surface + API (G1: separate auth area, env-credentialed) ────────
+async function handleAdminSurface(req, res, url, ip) {
+  const p = url.pathname;
+  if (p === '/admin' || p === '/admin/' || p === '/admin/login') {
+    return html(res, 200, ui.adminHtml(APP_CSS, ADMIN_JS, ADMIN_CONFIGURED));
+  }
+  if (p === '/admin/session' && req.method === 'POST') {
+    if (!ADMIN_CONFIGURED) return err(res, 503, 'ADMIN_NOT_CONFIGURED', 'ADMIN_EMAIL / ADMIN_PASSWORD env not set on this deployment');
+    if (!authRateLimit(`admin-login:${ip}`, 8, 300000)) return err(res, 429, 'RATE_LIMITED', 'too many attempts; wait five minutes');
+    const b = await readBody(req);
+    const emailOk = String(b.email ?? '').trim().toLowerCase() === String(process.env.ADMIN_EMAIL).trim().toLowerCase();
+    const passOk = typeof b.password === 'string' && b.password === process.env.ADMIN_PASSWORD;
+    if (!emailOk || !passOk) {
+      await audit(null, null, 'admin.login_failed', 'admin', '', { ip: ip.slice(0, 60) }).catch(() => {});
+      return err(res, 401, 'BAD_CREDENTIALS', 'platform admin credentials are incorrect');
+    }
+    setAdminCookie(res, mintAdminToken());
+    await audit(null, null, 'admin.login', 'admin', '', { ip: ip.slice(0, 60) }).catch(() => {});
+    return json(res, 200, { ok: true });
+  }
+  if (p === '/admin/session' && req.method === 'DELETE') {
+    clearAdminCookie(res);
+    return json(res, 200, { ok: true });
+  }
+  if (p.startsWith('/api/admin/')) {
+    if (!adminFromReq(req)) return err(res, 401, 'UNAUTHORIZED', 'platform admin session required');
+    return await handleAdminApi(req, res, url);
+  }
+  return err(res, 404, 'NOT_FOUND', 'route not found');
+}
+
+async function handleAdminApi(req, res, url) {
+  const p = url.pathname;
+  const method = req.method;
+  const q = url.searchParams;
+  const adminAudit = (action, entity, entityId, detail = {}) => audit(null, { id: null, email: 'platform-admin' }, action, entity, entityId, detail).catch(() => {});
+
+  if (p === '/api/admin/overview' && method === 'GET') {
+    const [orgs, users, mons, incs, subs, invs, subsPending] = await Promise.all([
+      store.list('orgs', { limit: 1000 }),
+      store.list('users', { limit: 1000 }),
+      store.list('monitors', { limit: 1000 }),
+      store.list('incidents', { filter: eq('status', 'open'), limit: 500 }),
+      store.list('subscriptions', { limit: 1000 }),
+      store.list('invoices', { limit: 2000 }),
+      store.list('orgs', { filter: eq('approval', 'pending'), limit: 1000 }),
+    ]);
+    const orgsD = orgs.data ?? []; const usersD = users.data ?? []; const monsD = mons.data ?? []; const subsD = subs.data ?? []; const invsD = invs.data ?? [];
+    const byPlan = {};
+    for (const s of subsD) if (s.status === 'active') byPlan[s.planName ?? s.planId] = (byPlan[s.planName ?? s.planId] ?? 0) + 1;
+    const mrr = subsD.filter((s) => s.status === 'active').reduce((acc, s) => acc + Number(s.amount ?? 0), 0);
+    return json(res, 200, {
+      orgs: { total: orgsD.length, pending: (subsPending.data ?? []).length, suspended: orgsD.filter((o) => o.approval === 'suspended').length },
+      users: { total: usersD.length, suspended: usersD.filter((u) => u.status === 'suspended').length },
+      monitors: { total: monsD.length, paused: monsD.filter((m) => m.paused === true).length, scheduled: engine.scheduledCount() },
+      incidents: { open: (incs.data ?? []).length },
+      billing: { activeSubscriptions: subsD.filter((s) => s.status === 'active').length, byPlan, mrr, invoices: invsD.length, paid: invsD.filter((i) => i.status === 'paid').length },
+      broadcast: (await platformSettings()).broadcast ?? null,
+      flags: (await platformSettings()).flags ?? {},
+      at: new Date().toISOString(),
+    });
+  }
+
+  if (p === '/api/admin/orgs' && method === 'GET') {
+    const qq = String(q.get('q') ?? '').toLowerCase();
+    const { data } = await store.list('orgs', { sort: 'createdAt:desc', limit: 1000 });
+    let out = data ?? [];
+    const { data: users } = await store.list('users', { limit: 1000 });
+    const ownerByOrg = new Map();
+    for (const u of users ?? []) { if (u.role === 'owner') ownerByOrg.set(String(u.orgId), u); }
+    if (!ownerByOrg.size) for (const u of users ?? []) { if (!ownerByOrg.has(String(u.orgId))) ownerByOrg.set(String(u.orgId), u); }
+    const { data: mons } = await store.list('monitors', { limit: 1000 });
+    const { data: subs } = await store.list('subscriptions', { limit: 1000 });
+    const monCount = new Map(); const activeSub = new Map();
+    for (const m of mons ?? []) monCount.set(String(m.orgId), (monCount.get(String(m.orgId)) ?? 0) + 1);
+    for (const s of subs ?? []) if (s.status === 'active') activeSub.set(String(s.orgId), s);
+    if (qq) out = out.filter((o) => String(o.name ?? '').toLowerCase().includes(qq) || String(ownerByOrg.get(String(o.id))?.email ?? '').toLowerCase().includes(qq));
+    return json(res, 200, {
+      data: out.map((o) => ({
+        id: o.id, name: o.name, approval: o.approval ?? 'active', plan: o.plan ?? null,
+        createdAt: o.createdAt ?? null, approvedAt: o.approvedAt ?? null, onboarded: o.onboarded === true,
+        ownerEmail: ownerByOrg.get(String(o.id))?.email ?? null, monitors: monCount.get(String(o.id)) ?? 0,
+        subscription: activeSub.get(String(o.id)) ? { status: activeSub.get(String(o.id)).status, planName: activeSub.get(String(o.id)).planName, periodEnd: activeSub.get(String(o.id)).periodEnd } : null,
+      })),
+    });
+  }
+  const orgActMatch = /^\/api\/admin\/orgs\/([^/]+)\/(approve|reject|suspend|activate|delete)$/.exec(p);
+  if (orgActMatch && method === 'POST') {
+    const id = decodeURIComponent(orgActMatch[1]);
+    const action = orgActMatch[2];
+    const org = await store.get('orgs', id);
+    if (!org) return err(res, 404, 'NOT_FOUND', 'organization not found');
+    if (action === 'delete') {
+      const { data: users } = await store.list('users', { filter: eq('orgId', String(id)), limit: 200 });
+      for (const u of users ?? []) {
+        const { data: sess } = await store.list('sessions', { filter: eq('userId', String(u.id)), limit: 100 });
+        for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true }).catch(() => {});
+        await store.delete('users', u.id).catch(() => {});
+      }
+      await store.delete('orgs', id);
+      await adminAudit('admin.org_deleted', 'org', id, { name: org.name });
+      return json(res, 200, { ok: true, deleted: true });
+    }
+    const next = { approve: 'active', activate: 'active', reject: 'rejected', suspend: 'suspended' }[action];
+    const patch = { approval: next, updatedAt: new Date().toISOString() };
+    if (next === 'active') { patch.approvedAt = new Date().toISOString(); patch.rejectedAt = null; patch.suspendedAt = null; }
+    if (next === 'rejected') patch.rejectedAt = new Date().toISOString();
+    if (next === 'suspended') patch.suspendedAt = new Date().toISOString();
+    const updated = await store.update('orgs', id, patch);
+    if (next !== 'active') {
+      // suspension/rejection takes effect immediately: revoke live sessions
+      const { data: users } = await store.list('users', { filter: eq('orgId', String(id)), limit: 200 });
+      for (const u of users ?? []) {
+        const { data: sess } = await store.list('sessions', { filter: eq('userId', String(u.id)), limit: 100 });
+        for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true, revokedAt: new Date().toISOString() }).catch(() => {});
+      }
+    }
+    await adminAudit(`admin.org_${action}`, 'org', id, { name: org.name, approval: next });
+    return json(res, 200, { ok: true, org: { id: updated?.id, name: updated?.name, approval: updated?.approval } });
+  }
+
+  if (p === '/api/admin/users' && method === 'GET') {
+    const qq = String(q.get('q') ?? '').toLowerCase();
+    const { data } = await store.list('users', { sort: 'createdAt:desc', limit: 1000 });
+    const { data: orgs } = await store.list('orgs', { limit: 1000 });
+    const orgName = new Map((orgs ?? []).map((o) => [String(o.id), o.name]));
+    let out = (data ?? []).map((u) => ({ id: u.id, email: u.email, name: u.name ?? '', role: u.role, status: u.status ?? 'active', orgId: u.orgId, orgName: orgName.get(String(u.orgId)) ?? null, createdAt: u.createdAt ?? null, lastLoginAt: u.lastLoginAt ?? null, totp: u.totp?.enabled === true }));
+    if (qq) out = out.filter((u) => String(u.email).toLowerCase().includes(qq) || String(u.orgName ?? '').toLowerCase().includes(qq));
+    return json(res, 200, { data: out });
+  }
+  const userActMatch = /^\/api\/admin\/users\/([^/]+)\/(suspend|activate|approve)$/.exec(p);
+  if (userActMatch && method === 'POST') {
+    const id = decodeURIComponent(userActMatch[1]);
+    const action = userActMatch[2];
+    const u = await store.get('users', id);
+    if (!u) return err(res, 404, 'NOT_FOUND', 'user not found');
+    const next = action === 'suspend' ? 'suspended' : 'active';
+    const updated = await store.update('users', id, { status: next, updatedAt: new Date().toISOString() });
+    if (next === 'suspended') {
+      const { data: sess } = await store.list('sessions', { filter: eq('userId', String(id)), limit: 100 });
+      for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true, revokedAt: new Date().toISOString() }).catch(() => {});
+    }
+    await adminAudit(`admin.user_${action}`, 'user', id, { email: u.email, status: next });
+    return json(res, 200, { ok: true, user: { id: updated?.id, email: updated?.email, status: updated?.status ?? 'active' } });
+  }
+
+  if (p === '/api/admin/monitors' && method === 'GET') {
+    const { data } = await store.list('monitors', { sort: 'createdAt:desc', limit: 1000 });
+    const { data: orgs } = await store.list('orgs', { limit: 1000 });
+    const orgName = new Map((orgs ?? []).map((o) => [String(o.id), o.name]));
+    return json(res, 200, {
+      data: (data ?? []).map((m) => ({
+        id: m.id, name: m.name, type: m.type, orgId: m.orgId, orgName: orgName.get(String(m.orgId)) ?? null,
+        status: m.paused === true || m.enabled === false ? 'paused' : (m.lastOk === true ? 'up' : m.lastOk === false ? 'down' : 'unknown'),
+        lastOk: m.lastOk ?? null, lastLatencyMs: m.lastLatencyMs ?? null, lastAt: m.lastAt ?? null, intervalSec: m.intervalSec ?? 60,
+      })),
+    });
+  }
+
+  if (p === '/api/admin/incidents' && method === 'GET') {
+    const limit = Math.min(Number(q.get('limit') ?? 100) || 100, 500);
+    const { data } = await store.list('incidents', { sort: 'openedAt:desc', limit });
+    return json(res, 200, { data: data ?? [] });
+  }
+
+  if (p === '/api/admin/subscriptions' && method === 'GET') {
+    const { data } = await store.list('subscriptions', { sort: 'updatedAt:desc', limit: 1000 });
+    const { data: orgs } = await store.list('orgs', { limit: 1000 });
+    const orgName = new Map((orgs ?? []).map((o) => [String(o.id), o.name]));
+    return json(res, 200, { data: (data ?? []).map((s) => ({ ...s, orgName: orgName.get(String(s.orgId)) ?? null })) });
+  }
+
+  if (p === '/api/admin/plans' && method === 'GET') {
+    const { data } = await store.list('plans', { limit: 50 });
+    return json(res, 200, { data: (data ?? []).sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99)) });
+  }
+  const planMatch = /^\/api\/admin\/plans\/([^/]+)$/.exec(p);
+  if (planMatch && (method === 'PATCH' || method === 'PUT')) {
+    const id = decodeURIComponent(planMatch[1]);
+    const plan = await store.get('plans', id);
+    if (!plan) return err(res, 404, 'NOT_FOUND', 'plan not found');
+    const v = validatePlan(await readBody(req), { partial: true });
+    if (!v.ok) return err(res, 400, 'VALIDATION', v.errors.join('; '));
+    const updated = await store.update('plans', id, { ...v.value, updatedAt: new Date().toISOString() });
+    await adminAudit('admin.plan_updated', 'plan', id, { fields: Object.keys(v.value) });
+    return json(res, 200, updated);
+  }
+
+  if (p === '/api/admin/audit' && method === 'GET') {
+    const limit = Math.min(Number(q.get('limit') ?? 150) || 150, 500);
+    const { data } = await store.list('audit_log', { sort: 'at:desc', limit });
+    return json(res, 200, { data: data ?? [] });
+  }
+
+  if (p === '/api/admin/broadcast' && method === 'GET') {
+    const s = await platformSettings(true);
+    return json(res, 200, { broadcast: s.broadcast ?? null, flags: s.flags ?? {} });
+  }
+  if (p === '/api/admin/broadcast' && method === 'POST') {
+    const b = await readBody(req);
+    const message = String(b.message ?? '').trim().slice(0, 300);
+    const level = ['info', 'warn', 'critical'].includes(String(b.level)) ? String(b.level) : 'info';
+    const broadcast = message ? { message, level, at: new Date().toISOString() } : null;
+    const s = await savePlatformSettings({ broadcast });
+    await adminAudit(broadcast ? 'admin.broadcast_set' : 'admin.broadcast_cleared', 'platform', 'platform', {});
+    return json(res, 200, { ok: true, broadcast: s.broadcast ?? null });
+  }
+
+  if (p === '/api/admin/flags' && method === 'GET') {
+    const s = await platformSettings(true);
+    return json(res, 200, { flags: s.flags ?? {} });
+  }
+  if (p === '/api/admin/flags' && method === 'POST') {
+    const b = await readBody(req);
+    const cur = (await platformSettings(true)).flags ?? {};
+    const flags = { ...cur };
+    for (const k of ['signupEnabled', 'maintenanceMode']) if (k in b) flags[k] = b[k] === true;
+    const s = await savePlatformSettings({ flags });
+    await adminAudit('admin.flags_updated', 'platform', 'platform', { flags });
+    return json(res, 200, { ok: true, flags: s.flags ?? {} });
+  }
+
+  return err(res, 404, 'NOT_FOUND', 'route not found');
+}
+
+// ── billing webhook (G3): signature-hash verified, then transaction re-verified ──
+async function handleBillingWebhook(req, res) {
+  const expected = process.env.FLW_SECRET_HASH || '';
+  const received = String(req.headers['verif-hash'] ?? '');
+  if (!expected || received !== expected) {
+    log('billing webhook: signature mismatch or FLW_SECRET_HASH not configured — rejected');
+    return err(res, 401, 'BAD_SIGNATURE', 'webhook signature verification failed');
+  }
+  let body;
+  try { body = await readBody(req, 131072); } catch (e) { return err(res, 400, 'BAD_JSON', 'invalid webhook payload'); }
+  const event = String(body?.['event'] ?? body?.event ?? '');
+  const data = body?.data ?? {};
+  const txRef = String(data.tx_ref ?? '');
+  const txId = data.id;
+  log(`billing webhook: event=${event} txRef=${txRef.slice(0, 40)}`);
+  if (!txRef || !txId) return json(res, 200, { ok: true, ignored: 'missing tx_ref/id' });
+  const { data: invs } = await store.list('invoices', { filter: eq('txRef', txRef), limit: 1 });
+  const invoice = invs?.[0];
+  if (!invoice) return json(res, 200, { ok: true, ignored: 'unknown tx_ref' });
+  if (invoice.status === 'paid') return json(res, 200, { ok: true, already: true });
+  const provider = billingProvider(log);
+  const verdict = await provider.verifyTransaction(txId);
+  if (!verdict.ok || verdict.status !== 'successful') {
+    await store.update('invoices', invoice.id, { status: 'failed', error: verdict.error ?? `status ${verdict.status}`, providerTxId: String(txId), updatedAt: new Date().toISOString() });
+    return json(res, 200, { ok: true, verified: false });
+  }
+  if (verdict.amount != null && Number(verdict.amount) < Number(invoice.amount)) {
+    await store.update('invoices', invoice.id, { status: 'failed', error: `amount mismatch (${verdict.amount} < ${invoice.amount})`, providerTxId: String(txId), updatedAt: new Date().toISOString() });
+    return err(res, 400, 'AMOUNT_MISMATCH', 'paid amount is less than the invoice amount');
+  }
+  const now = new Date().toISOString();
+  const plan = await store.get('plans', invoice.planId).catch(() => null);
+  const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', String(invoice.orgId)), limit: 10 });
+  const current = (subs ?? []).find((x) => x.status === 'active' || x.status === 'past_due');
+  const win = current?.periodEnd && Date.parse(current.periodEnd) > Date.now() && current.planId === invoice.planId
+    ? periodWindow(current.periodEnd)  // renewal: extend from the current period end
+    : periodWindow(null);
+  const subPatch = {
+    planId: invoice.planId, planName: invoice.planName ?? plan?.name ?? '', status: 'active',
+    amount: invoice.amount, currency: invoice.currency, ...win, autoRenew: true,
+    lastInvoiceId: invoice.id, lastPaidAt: now, updatedAt: now,
+  };
+  const sub = current
+    ? await store.update('subscriptions', current.id, subPatch)
+    : await store.insert('subscriptions', { orgId: String(invoice.orgId), customerEmail: invoice.customerEmail ?? '', createdAt: now, ...subPatch });
+  await store.update('invoices', invoice.id, {
+    status: 'paid', paidAt: now, providerTxId: String(txId), providerRef: verdict.raw?.flwRef ?? null,
+    periodStart: win.periodStart, periodEnd: win.periodEnd, updatedAt: now,
+  });
+  await store.update('orgs', String(invoice.orgId), { plan: invoice.planId, updatedAt: now }).catch(() => {});
+  await audit(String(invoice.orgId), null, 'billing.payment_confirmed', 'invoice', invoice.id, { number: invoice.number, amount: invoice.amount, currency: invoice.currency, provider: provider.name }).catch(() => {});
+  hub.publishIncident(String(invoice.orgId), { kind: 'billing', event: 'subscription.active', plan: sub.planName, periodEnd: sub.periodEnd });
+  log(`billing webhook: invoice ${invoice.number} paid — subscription active for org ${invoice.orgId}`);
+  return json(res, 200, { ok: true, verified: true, invoice: invoice.number });
 }
 
 // ── OpenAPI surface (honest, generated from the real routes) ──────────────────
@@ -993,6 +1679,38 @@ function openApiDoc() {
       '/heartbeat/{token}': { post: j('Inbound heartbeat (dead-man switch)', 'public') },
       '/echo': { post: j('Debug echo — returns method/headers/body (webhook receiver for tests)', 'public') },
       '/kiosk': { get: j('Full-screen NOC wall (HTML, session)', 'session') },
+      '/api/org': { patch: j('Update own org (name, onboarded flag) (admin)', 'session') },
+      '/api/team': { get: j('List org team members', 'session'), post: j('Invite a team member (admin)', 'session') },
+      '/api/team/{id}': { patch: j('Change member role (admin)', 'session'), delete: j('Remove team member (admin)', 'session') },
+      '/api/incidents/{id}/updates': { post: j('Post a status-page incident update (admin)', 'session') },
+      '/api/incidents/{id}/postmortem': { patch: j('Save incident post-mortem (admin)', 'session') },
+      '/api/billing': { get: j('Subscription, plan catalog and invoices', 'session') },
+      '/api/billing/checkout': { post: j('Start checkout for a plan (admin) — returns gateway link', 'session') },
+      '/api/billing/cancel': { post: j('Cancel auto-renewal (admin)', 'session') },
+      '/api/export/monitors.csv': { get: j('Export monitors as CSV', 'session') },
+      '/api/export/incidents.csv': { get: j('Export incidents as CSV', 'session') },
+      '/api/export/incidents.json': { get: j('Export incidents as JSON', 'session') },
+      '/api/export/monitors/{id}/probes.csv': { get: j('Export 90-day probe history as CSV', 'session') },
+      '/api/public/plans': { get: j('Public plan catalog (marketing/pricing)', 'public') },
+      '/api/public/demo': { get: j('Live platform self-status for the marketing demo widget', 'public') },
+      '/billing/webhook': { post: j('Payment gateway webhook (signature-hash verified)', 'public') },
+      '/billing/return': { get: j('Checkout return page', 'public') },
+      '/status/{slug}/subscribe': { post: j('Subscribe an email to status updates', 'public') },
+      '/admin': { get: j('Platform admin dashboard (separate env-credentialed auth area)', 'admin') },
+      '/admin/session': { post: j('Platform admin sign-in (ADMIN_EMAIL/ADMIN_PASSWORD env)', 'public') },
+      '/api/admin/overview': { get: j('Platform-wide counts (admin)', 'admin') },
+      '/api/admin/orgs': { get: j('All orgs with approval state (admin)', 'admin') },
+      '/api/admin/orgs/{id}/{action}': { post: j('approve|reject|suspend|activate|delete an org (admin)', 'admin') },
+      '/api/admin/users': { get: j('All users (admin)', 'admin') },
+      '/api/admin/users/{id}/{action}': { post: j('suspend|activate a user (admin)', 'admin') },
+      '/api/admin/monitors': { get: j('All monitors across orgs (admin)', 'admin') },
+      '/api/admin/incidents': { get: j('All incidents across orgs (admin)', 'admin') },
+      '/api/admin/subscriptions': { get: j('All subscriptions (admin)', 'admin') },
+      '/api/admin/plans': { get: j('Plan catalog (admin)', 'admin') },
+      '/api/admin/plans/{id}': { patch: j('Customize a plan (admin)', 'admin') },
+      '/api/admin/audit': { get: j('Platform-wide audit log (admin)', 'admin') },
+      '/api/admin/broadcast': { get: j('Current broadcast (admin)', 'admin'), post: j('Set/clear broadcast banner (admin)', 'admin') },
+      '/api/admin/flags': { get: j('Feature flags (admin)', 'admin'), post: j('Toggle feature flags (admin)', 'admin') },
     },
   };
 }
@@ -1006,9 +1724,18 @@ async function bootstrap() {
         email: process.env.UPTIME_ADMIN_EMAIL,
         password: process.env.UPTIME_ADMIN_PASSWORD,
         name: 'Owner',
+        approval: 'active',
       });
       log(`bootstrap: admin owner created for org "${org.name}" (${user.email}) from UPTIME_ADMIN_* env`);
     }
+    // Legacy orgs (pre-approval era) are grandfathered as active — no regression.
+    {
+      const { data: legacy } = await store.list('orgs', { limit: 1000 });
+      for (const o of legacy ?? []) {
+        if (!('approval' in o)) await store.update('orgs', o.id, { approval: 'active', approvedAt: o.approvedAt ?? new Date().toISOString() }).catch(() => {});
+      }
+    }
+    await seedPlans(store, log);
     if (process.env.UPTIME_SEED_DEMO === '1') {
       const { data: orgs } = await store.list('orgs', { limit: 1 });
       const org = orgs?.[0];
@@ -1046,6 +1773,45 @@ const purgeTimer = setInterval(() => {
   }).catch((e) => log(`retention purge failed: ${String(e).slice(0, 120)}`));
 }, 600000);
 purgeTimer.unref?.();
+
+// ── auto-renewal + past-due sweep (G3): honest states, no silent service cuts ──
+const renewalTimer = setInterval(() => {
+  (async () => {
+    const now = Date.now();
+    const { data: subs } = await store.list('subscriptions', { limit: 1000 });
+    for (const s of subs ?? []) {
+      const end = s.periodEnd ? Date.parse(s.periodEnd) : 0;
+      if (!end) continue;
+      if (s.status === 'active' && s.autoRenew !== false && end - now < 48 * 3600000 && end > now) {
+        // renewal due within 48h: raise a renewal invoice (kind renewal) with a fresh link
+        const plan = await store.get('plans', s.planId).catch(() => null);
+        if (!plan || Number(plan.priceMonthly ?? 0) === 0) continue;
+        const { data: dup } = await store.list('invoices', { filter: and(eq('orgId', String(s.orgId)), eq('status', 'due')), limit: 20 }).catch(() => ({ data: [] }));
+        if ((dup ?? []).some((i) => i.planId === s.planId && i.kind === 'renewal')) continue;
+        const invoice = await store.insert('invoices', {
+          orgId: String(s.orgId), number: await nextInvoiceNumber(store), planId: plan.id, planName: plan.name,
+          amount: plan.priceMonthly, currency: plan.currency ?? 'USD', status: 'due', kind: 'renewal',
+          provider: billingProvider(log).name, txRef: `renew_${plan.id}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          createdAt: new Date().toISOString(), periodStart: s.periodStart ?? new Date(now).toISOString(), periodEnd: s.periodEnd,
+          customerEmail: s.customerEmail ?? '',
+        });
+        const origin = process.env.UPTIME_PUBLIC_BASE_URL?.replace(/\/$/, '') || '';
+        const pay = await billingProvider(log).createPayment({
+          txRef: invoice.txRef, amount: invoice.amount, currency: invoice.currency,
+          redirectUrl: origin ? `${origin}/billing/return` : undefined, customer: { email: invoice.customerEmail },
+          title: `Uptime Monitor — ${plan.name} renewal`, description: 'Monthly renewal',
+        }).catch((e) => ({ ok: false, error: String(e?.message ?? e).slice(0, 160) }));
+        await store.update('invoices', invoice.id, { link: pay.link ?? null, error: pay.error ?? null, updatedAt: new Date().toISOString() });
+        log(`billing: renewal invoice ${invoice.number} raised for org ${s.orgId} (link ${pay.ok ? 'created' : 'failed'})`);
+      }
+      if (s.status === 'active' && end < now) {
+        await store.update('subscriptions', s.id, { status: s.autoRenew === false ? 'expired' : 'past_due', updatedAt: new Date().toISOString() });
+        log(`billing: subscription for org ${s.orgId} is ${s.autoRenew === false ? 'expired' : 'past_due'} (period ended ${s.periodEnd})`);
+      }
+    }
+  })().catch((e) => log(`renewal sweep failed: ${String(e).slice(0, 140)}`));
+}, 6 * 3600000);
+renewalTimer.unref?.();
 
 server.listen(PORT, HOST, () => {
   log(`listening on http://${HOST}:${PORT} (v${VERSION}, node ${process.version})`);

@@ -49,7 +49,7 @@ async function jfetch(path, { method = 'GET', body, cookie, auth } = {}) {
 
 // ── boot a fresh instance ─────────────────────────────────────────────────────
 const child = spawn('node', [join(ROOT, 'src/server.mjs')], {
-  env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', UPTIME_SEED_DEMO: '' },
+  env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', UPTIME_SEED_DEMO: '', ADMIN_EMAIL: 'platform-admin@smoke.test', ADMIN_PASSWORD: 'Bismillah-admin-1' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 const serverLog = [];
@@ -82,24 +82,32 @@ try {
   {
     const idx = await fetch(`${BASE}/`);
     const html = await idx.text();
-    ok(idx.status === 200, 'GET / serves the dashboard shell');
-    ok(html.includes('/assets/app.js') && html.includes('/assets/app.css'), 'shell mounts app.js + app.css');
-    for (const asset of ['/assets/app.css', '/assets/app.js', '/assets/status.js', '/assets/kiosk.js']) {
+    ok(idx.status === 200, 'GET / serves the marketing page');
+    ok(html.includes('mk-hero') && html.includes('/assets/marketing.js'), 'marketing page mounts hero + marketing.js');
+    const appx = await fetch(`${BASE}/app`);
+    const appHtml = await appx.text();
+    ok(appx.status === 200 && appHtml.includes('/assets/app.js') && appHtml.includes('/assets/app.css'), 'GET /app serves the dashboard shell');
+    for (const asset of ['/assets/app.css', '/assets/app.js', '/assets/status.js', '/assets/kiosk.js', '/assets/marketing.js', '/assets/admin.js']) {
       const r = await fetch(`${BASE}${asset}`);
       ok(r.status === 200, `GET ${asset} → 200`, `got ${r.status}`);
     }
     const appJs = await (await fetch(`${BASE}/assets/app.js`)).text();
-    ok(appJs.length > 20000, 'app.js is the full client (not a stub)', `${appJs.length} bytes`);
+    ok(appJs.length > 100000, 'app.js is the full client (not a stub)', `${appJs.length} bytes`);
     const kiosk = await fetch(`${BASE}/kiosk`);
     ok(kiosk.status === 200 && (await kiosk.text()).includes('kiosk-root'), 'GET /kiosk serves the NOC wall shell');
     const oa = await jfetch('/openapi.json');
     ok(oa.status === 200 && oa.json.paths && oa.json.paths['/api/monitors'], '/openapi.json lists real paths');
+    const plansPublic = await jfetch('/api/public/plans');
+    ok(plansPublic.status === 200 && (plansPublic.json.data ?? []).length === 4, 'public plans catalog seeded with 4 tiers');
+    const demo = await jfetch('/api/public/demo');
+    ok(demo.status === 200 && ['operational', 'degraded', 'outage'].includes(demo.json.overall), 'public demo widget endpoint honest');
   }
 
   section('auth: signup, bad login, login');
   const EMAIL = `smoke-${Date.now()}@example.com`;
   const PASSWORD = 'Bismillah-smoke-1';
   let cookie = '';
+  let adminCookie = '';
   {
     const bad = await jfetch('/auth/login', { method: 'POST', body: { email: EMAIL, password: 'wrong-password' } });
     ok(bad.status === 401 && bad.json?.error?.code === 'BAD_CREDENTIALS', 'wrong password → 401 BAD_CREDENTIALS');
@@ -116,6 +124,28 @@ try {
     const me = await jfetch('/auth/me', { cookie });
     ok(me.status === 200 && me.json.user.email === EMAIL.toLowerCase(), '/auth/me resolves the session');
     ok(me.json.user.role === 'owner' && me.json.org?.name === 'Smoke Org', 'owner role + org present');
+    ok(me.json.org?.approval === 'pending', 'G2: new org starts pending platform approval');
+
+    section('G2 approval gate: platform admin approves');
+    const gated = await jfetch('/api/monitors', { method: 'POST', cookie, body: { name: 'x', type: 'http', url: `${BASE}/healthz` } });
+    ok(gated.status === 403 && gated.json?.error?.code === 'ORG_NOT_ACTIVE', 'pending org cannot use the platform API');
+    const adminPage = await fetch(`${BASE}/admin`);
+    ok(adminPage.status === 200 && (await adminPage.text()).includes('admin-root'), 'GET /admin serves the platform admin console');
+    const adminBad = await jfetch('/admin/session', { method: 'POST', body: { email: 'platform-admin@smoke.test', password: 'wrong' } });
+    ok(adminBad.status === 401, 'admin login rejects wrong credentials');
+    const adminNoDb = await jfetch('/api/admin/overview');
+    ok(adminNoDb.status === 401, 'admin API requires the admin session');
+    const adminOk = await fetch(`${BASE}/admin/session`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'platform-admin@smoke.test', password: 'Bismillah-admin-1' }) });
+    ok(adminOk.status === 200, 'admin login with env credentials succeeds');
+    adminCookie = (adminOk.headers.getSetCookie?.() ?? []).find((c) => c.startsWith('um_admin='))?.split(';')[0] ?? '';
+    ok(adminCookie.startsWith('um_admin='), 'admin session cookie minted');
+    const pendingList = await jfetch('/api/admin/orgs', { cookie: adminCookie });
+    const pendingOrg = (pendingList.json?.data ?? []).find((o) => o.approval === 'pending' && o.ownerEmail === EMAIL.toLowerCase());
+    ok(!!pendingOrg, 'pending org appears in the admin approval list');
+    const approve = await jfetch(`/api/admin/orgs/${pendingOrg.id}/approve`, { method: 'POST', cookie: adminCookie });
+    ok(approve.status === 200 && approve.json.org?.approval === 'active', 'org approved by platform admin');
+    const meAfter = await jfetch('/auth/me', { cookie });
+    ok(meAfter.json.org?.approval === 'active', '/auth/me reflects approval');
   }
 
   section('monitors: create http monitor against /healthz');
@@ -386,6 +416,161 @@ try {
     ok(!!gotHello, '/api/rt streams an hello event for the org');
     const noSess = await fetch(`${BASE}/api/rt`);
     ok(noSess.status === 401, '/api/rt without session → 401');
+  }
+
+  section('UP-1: team management (G7)');
+  {
+    const noAuth = await jfetch('/api/team');
+    ok(noAuth.status === 401, 'team API requires a session');
+    const inv = await jfetch('/api/team', { method: 'POST', cookie, body: { email: `crew-${Date.now()}@example.com`, password: 'Bismillah-crew-1', name: 'Crew Member', role: 'viewer' } });
+    ok(inv.status === 201 && inv.json.role === 'viewer', 'teammate invited');
+    const team = await jfetch('/api/team', { cookie });
+    ok(team.json.data.length === 2, 'team list carries owner + invitee');
+    const member = team.json.data.find((u) => u.role === 'viewer');
+    const roleUp = await jfetch(`/api/team/${member.id}`, { method: 'PATCH', cookie, body: { role: 'admin' } });
+    ok(roleUp.status === 200 && roleUp.json.role === 'admin', 'role changed to admin');
+    const badRole = await jfetch(`/api/team/${member.id}`, { method: 'PATCH', cookie, body: { role: 'owner' } });
+    ok(badRole.status === 400, 'owner role not assignable via team API');
+    const removed = await jfetch(`/api/team/${member.id}`, { method: 'DELETE', cookie });
+    ok(removed.status === 200, 'teammate removed');
+  }
+
+  section('UP-1: incident updates + post-mortem (G4)');
+  {
+    const mk = await jfetch('/api/monitors', { method: 'POST', cookie, body: { name: 'Postmortem target', type: 'http', url: `${BASE}/definitely-down-404`, intervalSec: 10 } });
+    const downId = mk.json.id;
+    const inc = await waitFor(async () => {
+      const r = await jfetch('/api/incidents?status=open', { cookie });
+      return (r.json?.data ?? []).find((x) => x.monitorId === downId) ?? null;
+    }, { timeoutMs: 40000, label: 'incident for post-mortem' });
+    ok(!!inc, 'incident opened for the post-mortem flow');
+    const badUpd = await jfetch(`/api/incidents/${inc.id}/updates`, { method: 'POST', cookie, body: { status: 'wat', body: '' } });
+    ok(badUpd.status === 400, 'invalid update status rejected');
+    const upd = await jfetch(`/api/incidents/${inc.id}/updates`, { method: 'POST', cookie, body: { status: 'identified', body: 'Bad deploy identified; rolling back.' } });
+    ok(upd.status === 200 && (upd.json.updates ?? []).length === 1, 'incident update posted');
+    const resolvedUpd = await jfetch(`/api/incidents/${inc.id}/updates`, { method: 'POST', cookie, body: { status: 'resolved', body: 'Rollback complete, error rates normal.' } });
+    ok(resolvedUpd.status === 200 && resolvedUpd.json.status === 'resolved' && resolvedUpd.json.resolvedAt, 'resolved update resolves the incident');
+    const pm = await jfetch(`/api/incidents/${inc.id}/postmortem`, { method: 'PATCH', cookie, body: { summary: 'Bad deploy', rootCause: 'Unguarded config change', remediation: 'Added deploy checklist + canary' } });
+    ok(pm.status === 200 && pm.json.postMortem?.rootCause === 'Unguarded config change', 'post-mortem saved');
+    await jfetch(`/api/monitors/${downId}`, { method: 'DELETE', cookie });
+  }
+
+  section('UP-1: billing — plans, free activation, invoices (G3)');
+  {
+    const noAuth = await jfetch('/api/billing');
+    ok(noAuth.status === 401, 'billing API requires a session');
+    const bl = await jfetch('/api/billing', { cookie });
+    ok(bl.status === 200 && (bl.json.plans ?? []).length >= 4, 'billing endpoint lists the plan catalog');
+    ok(bl.json.billingConfigured === false, 'billing honestly reports gateway not configured in smoke env');
+    const free = (bl.json.plans ?? []).find((p) => Number(p.priceMonthly) === 0);
+    ok(!!free, 'free tier exists in the catalog');
+    const act = await jfetch('/api/billing/checkout', { method: 'POST', cookie, body: { planId: free.id } });
+    ok(act.status === 200 && act.json.activated === true, 'free tier activates without a gateway');
+    ok(act.json.invoice?.status === 'paid' && Number(act.json.invoice.amount) === 0, 'honest zero-cost invoice recorded');
+    const bl2 = await jfetch('/api/billing', { cookie });
+    ok(bl2.json.subscription?.status === 'active' && bl2.json.subscription?.planId === free.id, 'subscription active on the free plan');
+    ok((bl2.json.invoices ?? []).length >= 1, 'invoice listed in billing view');
+    const cancel = await jfetch('/api/billing/cancel', { method: 'POST', cookie });
+    ok(cancel.status === 200, 'cancel (auto-renew off) honored');
+    const whNoSig = await jfetch('/billing/webhook', { method: 'POST', body: { event: 'x', data: {} } });
+    ok(whNoSig.status === 401, 'billing webhook rejects unsigned requests');
+  }
+
+  section('UP-1: export (G8)');
+  {
+    const mons = await fetch(`${BASE}/api/export/monitors.csv`, { headers: { cookie } });
+    const monsCsv = await mons.text();
+    ok(mons.status === 200 && (mons.headers.get('content-disposition') ?? '').includes('attachment'), 'monitors CSV export served as attachment');
+    ok(monsCsv.includes('name,type,target'), 'monitors CSV header present');
+    const incs = await fetch(`${BASE}/api/export/incidents.json`, { headers: { cookie } });
+    const incsJson = await incs.json();
+    ok(incs.status === 200 && Array.isArray(incsJson.data), 'incidents JSON export served');
+    const incsCsv = await fetch(`${BASE}/api/export/incidents.csv`, { headers: { cookie } });
+    ok(incsCsv.status === 200, 'incidents CSV export served');
+    const probes = await fetch(`${BASE}/api/export/monitors/${monitorId}/probes.csv`, { headers: { cookie } });
+    const probesText = await probes.text();
+    ok(probes.status === 200 && probesText.startsWith('at,ok,latencyMs'), 'probe history CSV export served', `${probes.status} ${probesText.slice(0, 80)}`);
+  }
+
+  section('UP-1: status page v2 + subscribers (G5, G14)');
+  {
+    const sub = await fetch(`${BASE}/status/${SLUG}/subscribe`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'follower@example.com' }) });
+    const subJson = await sub.json().catch(() => ({}));
+    ok(sub.status === 201 && subJson.ok === true, 'status subscriber accepted', `${sub.status} ${JSON.stringify(subJson).slice(0, 120)}`);
+    const subDup = await fetch(`${BASE}/status/${SLUG}/subscribe`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'follower@example.com' }) });
+    const dupJson = await subDup.json().catch(() => ({}));
+    ok(subDup.status === 200 && dupJson.already === true, 'duplicate subscribe is idempotent', `${subDup.status} ${JSON.stringify(dupJson).slice(0, 120)}`);
+    const subBad = await fetch(`${BASE}/status/${SLUG}/subscribe`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'not-an-email' }) });
+    ok(subBad.status === 400, 'invalid subscriber email rejected');
+    const api = await jfetch(`/status/${SLUG}/api`);
+    ok(Array.isArray(api.json.incidents) && Array.isArray(api.json.maintenance), 'public payload carries incidents + maintenance arrays');
+    ok(api.json.monitors.every((m) => Array.isArray(m.perDay90)), 'public payload carries 90-day uptime bars');
+  }
+
+  section('UP-1: badge styles/sizes (G6)');
+  {
+    const flat = await fetch(`${BASE}/badge/${monitorId}.svg?style=flat&size=sm`);
+    const flatSvg = await flat.text();
+    ok(flat.status === 200 && flatSvg.includes('height="18"') && !flatSvg.includes('linearGradient'), 'flat sm badge served without gradient');
+    const plastic = await fetch(`${BASE}/badge/${monitorId}.svg?style=plastic&size=lg`);
+    const plasticSvg = await plastic.text();
+    ok(plastic.status === 200 && plasticSvg.includes('height="30"') && plasticSvg.includes('stroke="rgba(0,0,0,.35)"'), 'plastic lg badge served with gloss stroke');
+    const etag = plastic.headers.get('etag');
+    ok(!!etag, 'badge carries an ETag');
+    const revalidate = await fetch(`${BASE}/badge/${monitorId}.svg?style=plastic&size=lg`, { headers: { 'if-none-match': etag } });
+    ok(revalidate.status === 304, 'badge revalidates with If-None-Match → 304');
+  }
+
+  section('UP-1: one-off maintenance windows (G15)');
+  {
+    const start = new Date(Date.now() - 3600000).toISOString();
+    const end = new Date(Date.now() + 3600000).toISOString();
+    const once = await jfetch('/api/maintenance', { method: 'POST', cookie, body: { name: 'Smoke once window', kind: 'once', startAt: start, endAt: end } });
+    ok(once.status === 201 && once.json.kind === 'once', 'one-off maintenance window created');
+    const badOnce = await jfetch('/api/maintenance', { method: 'POST', cookie, body: { name: 'Bad once', kind: 'once', startAt: end, endAt: start } });
+    ok(badOnce.status === 400, 'one-off window with end before start rejected');
+    const onceDel = await jfetch(`/api/maintenance/${once.json.id}`, { method: 'DELETE', cookie });
+    ok(onceDel.status === 200, 'one-off window deleted');
+  }
+
+  section('UP-1: platform admin management surface (G1)');
+  {
+    const ov = await jfetch('/api/admin/overview', { cookie: adminCookie });
+    ok(ov.status === 200 && ov.json.orgs?.total >= 1 && typeof ov.json.billing?.mrr === 'number', 'admin overview counts orgs + billing');
+    const users = await jfetch('/api/admin/users', { cookie: adminCookie });
+    ok(users.status === 200 && (users.json.data ?? []).length >= 1, 'admin user list works');
+    const mons = await jfetch('/api/admin/monitors', { cookie: adminCookie });
+    ok(mons.status === 200 && (mons.json.data ?? []).length >= 1, 'admin monitor list works');
+    const incs = await jfetch('/api/admin/incidents', { cookie: adminCookie });
+    ok(incs.status === 200 && Array.isArray(incs.json.data), 'admin incident list works');
+    const subs = await jfetch('/api/admin/subscriptions', { cookie: adminCookie });
+    ok(subs.status === 200 && Array.isArray(subs.json.data), 'admin subscription list works');
+    const plans = await jfetch('/api/admin/plans', { cookie: adminCookie });
+    const growth = (plans.json.data ?? []).find((p) => p.id === 'plan_growth');
+    const planEdit = await jfetch(`/api/admin/plans/${growth.id}`, { method: 'PATCH', cookie: adminCookie, body: { priceMonthly: 31 } });
+    ok(planEdit.status === 200 && planEdit.json.priceMonthly === 31, 'admin plan customization works');
+    await jfetch(`/api/admin/plans/${growth.id}`, { method: 'PATCH', cookie: adminCookie, body: { priceMonthly: 29 } });
+    const flags = await jfetch('/api/admin/flags', { method: 'POST', cookie: adminCookie, body: { signupEnabled: false } });
+    ok(flags.status === 200 && flags.json.flags?.signupEnabled === false, 'signup feature flag toggled off');
+    const flagsBack = await jfetch('/api/admin/flags', { method: 'POST', cookie: adminCookie, body: { signupEnabled: true } });
+    ok(flagsBack.json.flags?.signupEnabled === true, 'signup feature flag restored');
+    const bc = await jfetch('/api/admin/broadcast', { method: 'POST', cookie: adminCookie, body: { message: 'Smoke broadcast', level: 'warn' } });
+    ok(bc.status === 200 && bc.json.broadcast?.message === 'Smoke broadcast', 'broadcast banner published');
+    const meBc = await jfetch('/auth/me', { cookie });
+    ok(meBc.json.broadcast?.message === 'Smoke broadcast', '/auth/me carries the broadcast to the app');
+    const bcClear = await jfetch('/api/admin/broadcast', { method: 'POST', cookie: adminCookie, body: { message: '' } });
+    ok(bcClear.status === 200 && bcClear.json.broadcast === null, 'broadcast cleared');
+    const audit = await jfetch('/api/admin/audit', { cookie: adminCookie });
+    ok(audit.status === 200 && (audit.json.data ?? []).length >= 10, 'platform-wide audit readable');
+    const adminActions = new Set((audit.json.data ?? []).map((x) => x.action));
+    ok(adminActions.has('admin.flags_updated') && adminActions.has('admin.broadcast_set'), 'admin actions audited');
+    // suspend a THROWAWAY user (never the session owner — that would revoke our cookie)
+    const throwaway = await jfetch('/api/team', { method: 'POST', cookie, body: { email: `susp-${Date.now()}@example.com`, password: 'Bismillah-tmp-1', role: 'viewer' } });
+    ok(throwaway.status === 201, 'throwaway user created for the suspend test');
+    const susp = await jfetch(`/api/admin/users/${throwaway.json.id}/suspend`, { method: 'POST', cookie: adminCookie });
+    ok(susp.status === 200 && susp.json.user?.status === 'suspended', 'user suspend works from the admin surface');
+    const react = await jfetch(`/api/admin/users/${throwaway.json.id}/activate`, { method: 'POST', cookie: adminCookie });
+    ok(react.status === 200, 'user reactivate works');
   }
 
   section('status page patch + delete, channel delete, monitor delete');
