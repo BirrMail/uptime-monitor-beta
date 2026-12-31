@@ -19,7 +19,7 @@
  * Full Lightbase client-contract compatibility (query/get/insert/update/delete/list/
  * ensureCollection/aggregate/health/auth sessions) so any Lightbase-facing platform
  * can switch layers by env alone: `<PREFIX>_BAAS_PROVIDER = lightbase | coslayer`
- * (default `coslayer`). NO reproducible keys, NO encryption — LBZ v1 no-keys container
+ * (default `coslayer`). NO reproducible keys, NO encryption — LBZ v1 no-keys container with real compression
  * exactly as the owner directed (lb1/src/storage/lbz.rs v1 decoder-exact).
  *
  * Storage contract:
@@ -133,35 +133,100 @@ export function loadCoslayerConfig(prefix, overrides = {}) {
   };
 }
 
-// ── LBZ v1 (identity chain) — decoder-exact with lb1/src/storage/lbz.rs v1 ─────
+// ── LBZ v1 (compressed multilayer chain) — decoder-superset of lb1/src/storage/lbz.rs v1 ─────
+// BismiLLAH (22 Rojab 1448 AH): the `.lbz` container now performs REAL compression.
+// The v1 container layout is UNCHANGED (magic `LBZ\x01`, header orig_len + orig_crc,
+// transform count byte, then one 5-byte descriptor {tid u8, plen u32le} + payload per
+// transform, written in APPLICATION order). Decode walks the descriptors forward,
+// then undoes every transform in REVERSE order until the original bytes return
+// (orig_len + orig_crc verified). Transform ids:
+//   tid 0 = identity (legacy v1.6 passthrough — decode-only, old containers stay readable)
+//   tid 1 = DEFLATE raw, level 9  (node:zlib deflateRawSync)
+//   tid 2 = GZIP, level 9         (node:zlib gzipSync)
+// Env: LBZ_LAYERS — number of compression layers, default 1, 0 = legacy identity,
+// capped at 4; LBZ_ALGO — 'deflate' (default) | 'gzip'. These are SECURITY layers
+// (binary container, not openable by a text editor) — NO encryption, as directed.
+// node:zlib loads via a guarded top-level await (Node-only; other runtimes fall
+// back to the legacy identity chain, which every decoder still reads).
 const LBZ_MAGIC = Buffer.from([0x4c, 0x42, 0x5a, 0x01]);
 const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; } return t; })();
 function crc32(buf) { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+let __lbzZlib = null;
+if (typeof process !== 'undefined' && process.versions?.node) {
+  try { __lbzZlib = await import('node:zlib'); } catch { __lbzZlib = null; }
+}
+function lbzLayerConfig() {
+  let layers = 1, algo = 'deflate';
+  try {
+    const L = parseInt(process.env.LBZ_LAYERS ?? '', 10);
+    if (Number.isFinite(L)) layers = Math.max(0, Math.min(4, L));
+    const A = String(process.env.LBZ_ALGO ?? '').toLowerCase();
+    if (A === 'gzip' || A === 'deflate') algo = A;
+  } catch {}
+  return { layers, algo };
+}
 function lbzEncode(raw) {
   const head = Buffer.alloc(13);
   LBZ_MAGIC.copy(head, 0);
   head.writeUInt32LE(raw.length, 4);
   head.writeUInt32LE(crc32(raw), 8);
-  head[12] = 1; // one transform in the chain
-  const desc = Buffer.alloc(5);
-  desc[0] = 0; // identity transform
-  desc.writeUInt32LE(raw.length, 1);
-  return Buffer.concat([head, desc, raw]);
+  const { layers, algo } = lbzLayerConfig();
+  const chain = [];
+  if (__lbzZlib && layers > 0) {
+    let cur = raw;
+    for (let i = 0; i < layers; i++) {
+      let out = null;
+      try { out = (algo === 'gzip') ? __lbzZlib.gzipSync(cur, { level: 9 }) : __lbzZlib.deflateRawSync(cur, { level: 9 }); } catch { out = null; }
+      if (!out || out.length === 0) break;
+      chain.push(out);
+      cur = out;
+    }
+  }
+  if (chain.length === 0) {
+    // identity chain (legacy shape): zlib unavailable or LBZ_LAYERS=0
+    head[12] = 1;
+    const desc = Buffer.alloc(5);
+    desc[0] = 0;
+    desc.writeUInt32LE(raw.length, 1);
+    return Buffer.concat([head, desc, raw]);
+  }
+  head[12] = chain.length;
+  const parts = [head];
+  const tid = algo === 'gzip' ? 2 : 1;
+  for (const seg of chain) {
+    const desc = Buffer.alloc(5);
+    desc[0] = tid;
+    desc.writeUInt32LE(seg.length, 1);
+    parts.push(desc, seg);
+  }
+  return Buffer.concat(parts);
 }
 function lbzDecode(buf) {
   if (!buf || buf.length < 18 || !buf.subarray(0, 4).equals(LBZ_MAGIC)) throw new Error('not an LBZ container');
   const orig = buf.readUInt32LE(4);
   const crc = buf.readUInt32LE(8);
   const n = buf[12];
-  let off = 13, out = null, tid = -1;
+  if (n < 1) throw new Error('LBZ container has no transforms');
+  const descs = [];
+  let off = 13;
   for (let i = 0; i < n; i++) {
-    tid = buf[off];
+    if (off + 5 > buf.length) throw new Error('LBZ truncated transform descriptor');
+    const tid = buf[off];
     const plen = buf.readUInt32LE(off + 1);
     off += 5;
-    out = buf.subarray(off, off + plen);
+    if (off + plen > buf.length) throw new Error('LBZ truncated transform payload');
+    descs.push([tid, buf.subarray(off, off + plen)]);
     off += plen;
   }
-  if (tid !== 0) throw new Error(`unsupported LBZ transform ${tid}`);
+  let out = descs[descs.length - 1][1];
+  for (let i = descs.length - 1; i >= 0; i--) {
+    const [tid, seg] = descs[i];
+    if (tid === 0) { out = seg; continue; }
+    if (!__lbzZlib) throw new Error(`LBZ transform ${tid} requires node:zlib`);
+    if (tid === 1) out = __lbzZlib.inflateRawSync(out);
+    else if (tid === 2) out = __lbzZlib.gunzipSync(out);
+    else throw new Error(`unsupported LBZ transform ${tid}`);
+  }
   if (out.length !== orig || crc32(out) !== crc) throw new Error('LBZ integrity failure');
   return out;
 }
