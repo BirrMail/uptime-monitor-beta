@@ -591,6 +591,7 @@ async function handleAuthRoutes(req, res, url, ip) {
     if (!(await verifyPassword(b.current, user.passwordHash))) return err(res, 401, 'BAD_CREDENTIALS', 'current password is incorrect');
     if (String(b.next ?? '').length < 8) return err(res, 400, 'WEAK_PASSWORD', 'new password must be at least 8 characters');
     await store.update('users', user.id, { passwordHash: await hashPassword(b.next), updatedAt: new Date().toISOString() });
+    auth.userCacheInvalidate();
     await audit(user.orgId, user, 'auth.password_changed', 'user', user.id, {});
     return json(res, 200, { ok: true });
   }
@@ -612,6 +613,7 @@ async function handleAuthRoutes(req, res, url, ip) {
     await store.update('users', user.id, {
       totp: { enabled: true, secret: protectSecret(pending, log), pendingSecret: null, enabledAt: new Date().toISOString() },
     });
+    auth.userCacheInvalidate();
     await audit(user.orgId, user, 'auth.2fa_enabled', 'user', user.id, {});
     return json(res, 200, { ok: true });
   }
@@ -621,6 +623,7 @@ async function handleAuthRoutes(req, res, url, ip) {
     const secret = revealSecret(user.totp.secret);
     if (!verifyTotp(secret, b.code)) return err(res, 401, 'BAD_OTP', 'invalid two-factor code');
     await store.update('users', user.id, { totp: { enabled: false, secret: null, pendingSecret: null } });
+    auth.userCacheInvalidate();
     await audit(user.orgId, user, 'auth.2fa_disabled', 'user', user.id, {});
     return json(res, 200, { ok: true });
   }
@@ -966,6 +969,7 @@ async function handleApi(req, res, url, ctx) {
       if (String(target.id) === String(user.id)) return err(res, 400, 'VALIDATION', 'cannot change your own role');
       if (target.role === 'owner') return err(res, 400, 'VALIDATION', 'the owner role cannot be changed here');
       const updated = await store.update('users', id, { role, updatedAt: new Date().toISOString() });
+      auth.userCacheInvalidate();
       await audit(orgId, user, 'team.role_changed', 'user', id, { role });
       return json(res, 200, publicUser(updated));
     }
@@ -1698,6 +1702,7 @@ async function handleAdminApi(req, res, url) {
       const pw = String(b?.password ?? 'Laailaaha-illa-ALLAH');
       if (pw.length < 8) return err(res, 400, 'WEAK_PASSWORD', 'password must be at least 8 characters');
       await store.update('users', id, { passwordHash: await hashPassword(pw), updatedAt: new Date().toISOString() });
+      auth.userCacheInvalidate();
       const { data: sess } = await store.list('sessions', { filter: eq('userId', String(id)), limit: 200 });
       for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true, revokedAt: new Date().toISOString() }).catch(() => {});
       await adminAudit('admin.user_password_reset', 'user', id, { email: u.email, sessionsRevoked: (sess ?? []).length });
@@ -1705,6 +1710,7 @@ async function handleAdminApi(req, res, url) {
     }
     const next = action === 'suspend' ? 'suspended' : 'active';
     const updated = await store.update('users', id, { status: next, updatedAt: new Date().toISOString() });
+    auth.userCacheInvalidate();
     if (next === 'suspended') {
       const { data: sess } = await store.list('sessions', { filter: eq('userId', String(id)), limit: 100 });
       for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true, revokedAt: new Date().toISOString() }).catch(() => {});

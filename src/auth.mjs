@@ -82,10 +82,23 @@ export function revealSecret(enc) {
 export function createAuthService({ store, log = () => {} } = {}) {
   const nowIso = () => new Date().toISOString();
 
+  // Bismillah (23 Rojab 1448 AH): login fast-path. The bucket can stall for
+  // seconds at a time on the throttled box and the login path pays it several
+  // times; a short-TTL read cache keeps the common case at ~one bucket call.
+  // ANY user mutation invalidates the whole cache — a changed password hash or
+  // a suspended status can never be served stale.
+  const USER_CACHE = new Map(); // email -> { at, user }
+  const USER_CACHE_TTL_MS = 60_000;
+  const userCacheInvalidate = () => USER_CACHE.clear();
+
   async function findUserByEmail(email) {
     const e = String(email || '').trim().toLowerCase();
+    const hit = USER_CACHE.get(e);
+    if (hit && Date.now() - hit.at < USER_CACHE_TTL_MS) return hit.user;
     const { data } = await store.list('users', { filter: { field: 'email', op: 'eq', value: e }, limit: 1 });
-    return data?.[0] ?? null;
+    const user = data?.[0] ?? null;
+    USER_CACHE.set(e, { at: Date.now(), user });
+    return user;
   }
 
   async function createOrgWithOwner({ orgName, email, password, name, approval = 'active' }) {
@@ -100,6 +113,7 @@ export function createAuthService({ store, log = () => {} } = {}) {
       orgId: String(org.id), email: e, name: String(name || '').slice(0, 120), role: 'owner', status: 'active',
       passwordHash: await hashPassword(password), totp: { enabled: false }, createdAt: nowIso(), updatedAt: nowIso(),
     });
+    userCacheInvalidate();
     // audit trail is honest but must never sit on the signup critical path
     auditInsert(org.id, user, 'auth.signup', 'org', org.id, { email: e, orgName: org.name, approval }).catch(() => {});
     return { org, user };
@@ -115,6 +129,7 @@ export function createAuthService({ store, log = () => {} } = {}) {
       orgId: String(orgId), email: e, name: String(name || '').slice(0, 120), role,
       passwordHash: await hashPassword(password), totp: { enabled: false }, createdAt: nowIso(), updatedAt: nowIso(),
     });
+    userCacheInvalidate();
     auditInsert(orgId, user, 'auth.user_created', 'user', user.id, { email: e, role }).catch(() => {});
     return user;
   }
@@ -177,6 +192,6 @@ export function createAuthService({ store, log = () => {} } = {}) {
 
   return {
     findUserByEmail, createOrgWithOwner, createUser, createSession, resolveSession,
-    revokeSession, auditInsert, userCount,
+    revokeSession, auditInsert, userCount, userCacheInvalidate,
   };
 }
