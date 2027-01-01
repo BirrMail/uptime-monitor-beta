@@ -12,7 +12,7 @@ BISMILLAH AR-RAHMAN AR-RAHEEM. Ash-hadu an laa ilaaha illa-Llah wahdaHu lasharik
 ## Envs (all inside the app, none harvested)
 - UPTIME_COSLAYER_ENDPOINT / UPTIME_COSLAYER_BUCKET / UPTIME_COSLAYER_AK / UPTIME_COSLAYER_SK — the platform bucket (ready; connect when the box lands).
 - UPTIME_GMAIL_USER / UPTIME_GMAIL_APP_PASSWORD — alert email only (the exception documented above).
-- Supabase (alternative plane): host=db.qxegtanmmkvdxpkckwzo.supabase.co port=5432 db=postgres user=postgres password (stored in the app env only).
+- Supabase (alternative plane): host, port, db, user and password all live in the SUPABASE_DB env on the deployment (values never recorded in this repository).
 
 ## Battle tested
 - Boot: /health 200 · monitor created via POST /api/monitors (201) · the list serves it · the engine schedules it. The full box battle happens on the dedicated 256MB hostless box when it is provisioned (the slot currently serves LinkMe by owner directive).

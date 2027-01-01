@@ -99,7 +99,25 @@ Priority scale: P0 = blocks enterprise adoption; P1 = table stakes for enterpris
 | G14 | Status-page subscribers with confirmation and notification on incident open/resolve | P2 | Better Stack, Instatus | Implemented: subscriber store + hook wired into incident engine events. |
 | G15 | One-off maintenance windows (in addition to recurring weekly) | P2 | StatusCake, Better Stack | Implemented: window kind `once` with explicit start/end ISO times. |
 
-## 5. Out of scope for this revamp (honest remainder)
+## 5. Track 2-b additions (23 Rojab 1448 AH)
+
+Track 2-b re-benchmarked the same platform set (UptimeRobot, Better Stack, Checkly, Pingdom, Statuspage/Instatus), rebuilt every visual surface on the bespoke "Pine and Paper" design system, and closed the remaining genuinely-missing gaps. Rows below extend section 4's register; full dispositions live in docs/UPTIME-GAPS.md section 3.
+
+| # | Gap | Priority | Source platforms | Disposition in track 2-b |
+| --- | --- | --- | --- | --- |
+| G16 | Alert re-notify/escalation repeat policies (re-alert while an incident stays open) | P1 | Better Stack, StatusCake, Pingdom | Implemented: per-channel reNotifySec, quiet hours honored, per-incident alert log persisted, deliveries recorded as kind "renotify". |
+| G17 | Domain expiry monitoring (whois/RDAP radar) | P1 | UptimeRobot, StatusCake | Implemented: `domain` monitor type over RDAP (HTTPS), day thresholds, registrar metadata, honest errors. |
+| G18 | JSON-path body assertions on HTTP checks | P2 | Checkly, Pingdom | Implemented: optional dot-path assertion with expected-substring mode on http/keyword monitors. |
+| G19 | Weekly executive digest / scheduled reporting | P2 | Pingdom, Better Stack | Implemented: opt-in per-org Monday digest email (fleet state, per-monitor 24h uptime, 7-day incidents, plan). |
+| G20 | Rejection reason + realtime approval notifications | P1 | (private-instance governance) | Implemented: admin reject stores a stated reason surfaced on the waiting room + login error; owner emailed; live SSE to both the org and a new admin realtime channel. |
+| G21 | Admin invoice ledger, system health, user password reset, custom plan tiers | P1 | StatusCake org mgmt, self-host norms | Implemented on the platform-admin console (incl. a realtime console refresh channel). |
+| G22 | Downgrade scheduling + emailed receipts | P1 | UptimeRobot, Pingdom | Implemented: downgrade-at-period-end (pendingPlanId consumed by the renewal sweep, undoable), receipt email per paid invoice. |
+| G23 | Badge formats flat-square + for-the-badge | P2 | shields.io conventions | Implemented beside flat/rounded/plastic + vertical; legacy URLs unchanged; docs/BADGES.md is the reference. |
+| G24 | Status page component grouping + RSS feed | P2 | Instatus, Better Stack | Implemented: group headings from monitor groups; RSS 2.0 per page; 90d/30d/7d uptime columns. |
+| G25 | Bespoke design system distinct from the previous template look | P0 | (quality bar: Linear/Vercel/Better Stack) | Implemented: "Pine and Paper" tokens, hairline-first surfaces, dotted-grid textures, eyebrow labels, micro-interactions, skeletons, a11y focus rings, reduced-motion, light/dark parity across every surface. |
+| G26 | Guided onboarding with alert-email verification and embed step | P2 | Better Stack, Checkly | Implemented: labeled four-step wizard with live progress, test-alert delivery, copyable iframe embed snippet. |
+
+## 6. Out of scope for this revamp (honest remainder)
 
 - SSO/SAML/OIDC federation — requires an IdP and secrets pipeline beyond this box; documented as a future enterprise tier.
 - Mobile push/SMS/voice alerting — needs third-party carriers; webhook + telegram + email + Slack/Discord/Teams cover the alert surface.
