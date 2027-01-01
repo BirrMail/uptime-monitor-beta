@@ -42,9 +42,16 @@ export function sha256hex(s) {
 }
 
 // ── secrets at rest (TOTP secrets, webhook signing keys) ──────────────────────
+// Memoized: encrypt/decrypt run inside request paths, and re-deriving the same
+// scrypt key per call stalls the event loop on CPU-throttled boxes. Same
+// parameters and key material — one derivation per process.
+let SECRET_KEY_MEMO = null;
 function secretKey() {
-  const base = process.env.SESSION_SECRET || 'uptime-no-session-secret-set-honest-dev-fallback';
-  return crypto.scryptSync(base, 'uptime-secrets-at-rest-salt', 32);
+  if (!SECRET_KEY_MEMO) {
+    const base = process.env.SESSION_SECRET || 'uptime-no-session-secret-set-honest-dev-fallback';
+    SECRET_KEY_MEMO = crypto.scryptSync(base, 'uptime-secrets-at-rest-salt', 32);
+  }
+  return SECRET_KEY_MEMO;
 }
 export function encryptSecret(plain) {
   const iv = crypto.randomBytes(12);

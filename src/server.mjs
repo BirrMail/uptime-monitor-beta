@@ -119,8 +119,17 @@ const incidents = createIncidentEngine({ store, alerts, log, onIncidentEvent: no
 // request credentials match ADMIN_EMAIL / ADMIN_PASSWORD from the environment.
 const ADMIN_COOKIE = 'um_admin';
 const ADMIN_CONFIGURED = Boolean(process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD);
+// The HMAC key for the admin cookie is derived ONCE (memoized): the previous
+// per-request scryptSync re-derived the same key on every admin call, and on a
+// CPU-throttled 128MB box that synchronous KDF stalled the whole event loop
+// for seconds at a time — the same class of stall milestone 7 removed from the
+// user-auth path. Same parameters, same key, one derivation.
+let ADMIN_COOKIE_KEY = null;
 function adminCookieKey() {
-  return crypto.scryptSync(process.env.SESSION_SECRET || `uptime-admin-${process.env.ADMIN_EMAIL ?? ''}`, 'uptime-admin-cookie-salt', 32);
+  if (!ADMIN_COOKIE_KEY) {
+    ADMIN_COOKIE_KEY = crypto.scryptSync(process.env.SESSION_SECRET || `uptime-admin-${process.env.ADMIN_EMAIL ?? ''}`, 'uptime-admin-cookie-salt', 32);
+  }
+  return ADMIN_COOKIE_KEY;
 }
 function mintAdminToken() {
   const body = Buffer.from(JSON.stringify({ exp: Date.now() + 12 * 3600000, jti: crypto.randomBytes(8).toString('hex') })).toString('base64url');
