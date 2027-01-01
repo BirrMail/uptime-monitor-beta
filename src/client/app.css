@@ -450,10 +450,13 @@ tbody tr:hover { background: var(--brand-tint-2); }
   animation: breathe 2.6s ease infinite;
 }
 [data-theme="dark"] .pending-icon { color: var(--brand-3); }
-.steps { display: flex; gap: 6px; margin: 16px 0; }
+.steps { display: flex; gap: 6px; margin: 16px 0 6px; }
 .steps span { flex: 1; height: 4px; border-radius: 999px; background: var(--line); transition: background var(--speed-slow) ease; }
 .steps span.done { background: var(--brand-2); }
 .steps span.now { background: color-mix(in srgb, var(--brand-2) 45%, var(--line)); }
+.onb-labels { display: flex; gap: 6px; margin-bottom: 8px; }
+.onb-labels span { flex: 1; text-align: center; font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.onb-labels span.on { color: var(--brand); }
 .onb-choice {
   text-align: left; border: 1px solid var(--line); border-radius: 12px; padding: 13px 15px;
   cursor: pointer; margin-bottom: 9px; background: var(--card);

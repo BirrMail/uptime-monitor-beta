@@ -49,7 +49,7 @@ async function jfetch(path, { method = 'GET', body, cookie, auth } = {}) {
 
 // ── boot a fresh instance ─────────────────────────────────────────────────────
 const child = spawn('node', [join(ROOT, 'src/server.mjs')], {
-  env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', UPTIME_SEED_DEMO: '', ADMIN_EMAIL: 'platform-admin@smoke.test', ADMIN_PASSWORD: 'Bismillah-admin-1' },
+  env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', UPTIME_SEED_DEMO: '', ADMIN_EMAIL: 'platform-admin@smoke.test', ADMIN_PASSWORD: 'Bismillah-admin-1', FLW_SECRET_HASH: 'smoke-webhook-hash' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 const serverLog = [];
@@ -474,8 +474,27 @@ try {
     ok((bl2.json.invoices ?? []).length >= 1, 'invoice listed in billing view');
     const cancel = await jfetch('/api/billing/cancel', { method: 'POST', cookie });
     ok(cancel.status === 200, 'cancel (auto-renew off) honored');
+    const starterPlan = (bl2.json.plans ?? []).find((p) => p.id === 'plan_starter');
+    const paidCheckout = await jfetch('/api/billing/checkout', { method: 'POST', cookie, body: { planId: starterPlan.id } });
+    ok(paidCheckout.status === 502 && paidCheckout.json?.error?.code === 'GATEWAY_ERROR', '2-b: paid checkout initiation honestly reports the unconfigured gateway (502 GATEWAY_ERROR)', `got ${paidCheckout.status} ${paidCheckout.json?.error?.code}`);
+    const bl3 = await jfetch('/api/billing', { cookie });
+    const failedInv = (bl3.json.invoices ?? []).find((i) => i.planId === starterPlan.id && i.status === 'failed');
+    ok(!!failedInv && String(failedInv.error ?? '').length > 0, '2-b: failed checkout recorded as an honest failed invoice with the gateway error');
     const whNoSig = await jfetch('/billing/webhook', { method: 'POST', body: { event: 'x', data: {} } });
     ok(whNoSig.status === 401, 'billing webhook rejects unsigned requests');
+    const whWrongSig = await fetch(`${BASE}/billing/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', 'verif-hash': 'totally-wrong-hash' }, body: JSON.stringify({ event: 'charge.completed', data: { tx_ref: 'x', id: 1 } }) });
+    ok(whWrongSig.status === 401, '2-b: billing webhook rejects a wrong signature');
+    // Correct signature + unknown tx_ref is honestly ignored (no state change).
+    const whUnk = await fetch(`${BASE}/billing/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', 'verif-hash': 'smoke-webhook-hash' }, body: JSON.stringify({ event: 'charge.completed', data: { tx_ref: 'unknown-tx-ref', id: 12345 } }) });
+    const whUnkJson = await whUnk.json().catch(() => ({}));
+    ok(whUnk.status === 200 && whUnkJson.ok === true && whUnkJson.ignored === 'unknown tx_ref', '2-b: webhook with correct signature + unknown tx_ref is ignored honestly');
+    // Correct signature + the failed invoice's tx_ref: double-verification runs
+    // against the gateway (unconfigured here) and the invoice stays failed.
+    const whVerify = await fetch(`${BASE}/billing/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', 'verif-hash': 'smoke-webhook-hash' }, body: JSON.stringify({ event: 'charge.completed', data: { tx_ref: failedInv.txRef, id: 999888 } }) });
+    ok(whVerify.status === 200, '2-b: signed webhook accepted');
+    const bl4 = await jfetch('/api/billing', { cookie });
+    const stillFailed = (bl4.json.invoices ?? []).find((i) => i.id === failedInv.id);
+    ok(stillFailed?.status === 'failed', '2-b: transaction double-verification against the gateway keeps the invoice honestly failed without a gateway');
   }
 
   section('UP-1: export (G8)');

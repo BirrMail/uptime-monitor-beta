@@ -1814,16 +1814,18 @@
   }
   setInterval(() => { if (S.me && (S.me.org?.approval ?? 'active') !== 'active') recheckPending(); }, 20000);
 
-  // ═════════════════════════════ ONBOARDING (G11) ══════════════════════════════
+  // ═════════════════════════════ ONBOARDING (G11, track 2-b) ══════════════════
+  const ONB_STEPS = ['Monitor', 'Alerts', 'Status page', 'Embed'];
   function onbSteps(done) {
-    return `<div class="steps" aria-hidden="true">${[0, 1, 2, 3].map((i) => `<span class="${i <= done ? 'done' : ''}"></span>`).join('')}</div>`;
+    return `<div class="steps" aria-hidden="true">${ONB_STEPS.map((_, i) => `<span class="${i < done ? 'done' : i === done ? 'now' : ''}"></span>`).join('')}</div>
+    <div class="onb-labels" aria-hidden="true">${ONB_STEPS.map((l, i) => `<span class="${i <= done ? 'on' : ''}">${esc(l)}</span>`).join('')}</div>`;
   }
   async function renderOnboarding() {
     const main = $('#main'); if (!main) { location.hash = '#/monitors'; return; }
     const step = S.onbStep ?? 0;
     let monCount = 0;
     try { monCount = ((await api('/api/monitors')).data ?? []).length; } catch { /* handled by gate */ }
-    if (monCount > 0) { sessionStorage.setItem('um-onboarded', '1'); }
+    if (monCount > 0 && !S.onbStay) { sessionStorage.setItem('um-onboarded', '1'); }
     main.innerHTML = `
       <div class="card" style="max-width:680px;margin:0 auto;padding:24px">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1870,42 +1872,77 @@
         <div class="form-actions">
           <button class="btn ghost" id="ob-skip2">Do this later</button>
           <button class="btn" id="ob-create2">Create channel</button>
+        </div>
+        <div id="ob-verify" hidden>
+          <div class="banner info" style="margin-top:14px">Channel created. Send a test alert to verify it lands — that is your alert-path proof.</div>
+          <div class="form-actions"><button class="btn" id="ob-test">Send test alert now</button></div>
         </div>`;
       const mk = async () => {
         const errEl = document.getElementById('ob-err'); errEl.hidden = true;
         const t = document.getElementById('ob-chtype').value;
         const target = document.getElementById('ob-chtarget').value;
         try {
-          await api('/api/channels', { method: 'POST', body: { name: document.getElementById('ob-chname').value, type: t, target } });
+          const r = await api('/api/channels', { method: 'POST', body: { name: document.getElementById('ob-chname').value, type: t, target } });
+          S.onbChannelId = r.id ?? null;
           toast('Alert channel created');
-          S.onbStep = 2; renderOnboarding();
+          document.getElementById('ob-verify').hidden = false;
+          document.getElementById('ob-create2').disabled = true;
+          document.getElementById('ob-skip2').textContent = 'Continue';
         } catch (e) { errEl.textContent = e.message; errEl.hidden = false; }
       };
       document.getElementById('ob-create2').addEventListener('click', mk);
       document.getElementById('ob-skip2').addEventListener('click', () => { S.onbStep = 2; renderOnboarding(); });
+      const testBtn = document.getElementById('ob-test');
+      if (testBtn) testBtn.addEventListener('click', async () => {
+        testBtn.disabled = true;
+        try {
+          const r = await api(`/api/channels/${encodeURIComponent(S.onbChannelId)}/test`, { method: 'POST' });
+          toast(r.ok ? 'Test alert delivered — check the inbox' : `Test failed: ${r.error ?? 'unknown'}`, r.ok ? 'ok' : 'error', 6000);
+        } catch (e) { toast(e.message, 'error'); }
+        finally { testBtn.disabled = false; }
+      });
     } else if (step === 2) {
       body.innerHTML = `
         <h3 style="margin-top:14px">Step 3 — publish a status page</h3>
         <label for="ob-spname">Status page name</label><input id="ob-spname" placeholder="Company Status" maxlength="120">
-        <p class="hint">The public URL becomes /status/&lt;your-name&gt; with a live banner, 90-day bars, incident timeline, maintenance and an email subscribe hook.</p>
+        <p class="hint">The public URL becomes /status/&lt;your-name&gt; with a live banner, 90-day bands, the incident timeline, maintenance windows, an email subscribe hook and an RSS feed.</p>
         <div class="form-error" id="ob-err" role="alert" hidden></div>
         <div class="form-actions">
           <button class="btn ghost" id="ob-skip3">Do this later</button>
           <button class="btn" id="ob-create3">Publish page</button>
+        </div>
+        <div id="ob-slugbox" hidden style="margin-top:12px">
+          <div class="banner info" style="margin:0">Published. Next: embed the compact variant anywhere.</div>
+          <label>Embed snippet (compact iframe variant)</label>
+          <textarea id="ob-embed" readonly rows="3" style="font-family:var(--mono);font-size:11.5px"></textarea>
+          <div class="form-actions"><button class="btn ghost sm" id="ob-copy-embed">${ico('copy', 13)} Copy embed code</button><button class="btn sm" id="ob-next4">Continue</button></div>
         </div>`;
       const mk = async () => {
         const errEl = document.getElementById('ob-err'); errEl.hidden = true;
         try {
-          await api('/api/status-pages', { method: 'POST', body: { name: document.getElementById('ob-spname').value } });
+          const r = await api('/api/status-pages', { method: 'POST', body: { name: document.getElementById('ob-spname').value } });
+          S.onbSlug = r.slug ?? null;
           toast('Status page published');
-          S.onbStep = 3; renderOnboarding();
+          const box = document.getElementById('ob-slugbox');
+          box.hidden = false;
+          document.getElementById('ob-create3').disabled = true;
+          document.getElementById('ob-skip3').textContent = 'Continue';
+          const embed = `<iframe src="${origin()}/status/${encodeURIComponent(r.slug ?? '')}?embed=1" style="width:100%;height:420px;border:0;border-radius:12px" title="Status" loading="lazy"></iframe>`;
+          document.getElementById('ob-embed').value = embed;
         } catch (e) { errEl.textContent = e.message; errEl.hidden = false; }
       };
       document.getElementById('ob-create3').addEventListener('click', mk);
       document.getElementById('ob-skip3').addEventListener('click', () => { S.onbStep = 3; renderOnboarding(); });
+      const copyBtn = document.getElementById('ob-copy-embed');
+      if (copyBtn) copyBtn.addEventListener('click', () => copyText(document.getElementById('ob-embed').value, 'Embed code copied'));
+      const next4 = document.getElementById('ob-next4');
+      if (next4) next4.addEventListener('click', () => { S.onbStep = 3; renderOnboarding(); });
     } else {
+      const links = [];
+      if (S.onbSlug) links.push(`<a href="/status/${encodeURIComponent(S.onbSlug)}" target="_blank" rel="noopener">Open your status page</a>`);
       body.innerHTML = `
         <div class="banner info" style="margin-top:14px">Setup complete — your organization is ready. The probe engine is already cycling.</div>
+        ${links.length ? `<p class="kv" style="margin:10px 0 0">${links.join(' · ')}</p>` : ''}
         <div class="row-actions" style="justify-content:flex-end">
           <button class="btn" id="ob-done">Open dashboard</button>
         </div>`;
