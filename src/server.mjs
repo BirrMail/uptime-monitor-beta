@@ -185,14 +185,34 @@ function sseSend(res, event, data) {
 }
 
 // ── probe pipeline ────────────────────────────────────────────────────────────
-const statsCache = new Map(); // orgId -> { at, map }
-function bustStats(orgId) { statsCache.delete(String(orgId)); }
+// Rolling-24h stats are heavily read (badges, monitor cards, status pages) and
+// invalidated by every probe insert. On a CPU-throttled box a full recompute
+// per request caused multi-second latency spikes, so the cache is bounded
+// (30s TTL) with a stale-while-recompute refresh: requests always get a value
+// immediately, a background job refreshes it at most once per TTL window.
+const statsCache = new Map(); // orgId -> { at, map, recomputing? }
+function bustStats(orgId) {
+  const c = statsCache.get(String(orgId));
+  // soft bust: a fresh-enough snapshot is served while the background refresh
+  // picks up the just-landed probe; only truly stale entries drop right away
+  if (c && Date.now() - c.at > 20000) statsCache.delete(String(orgId));
+}
 async function stats24h(orgId) {
   const key = String(orgId);
   const c = statsCache.get(key);
   if (c && Date.now() - c.at < 30000) return c.map;
-  const since = new Date(Date.now() - 86400000).toISOString();
-  const map = await store.probeStats(orgId, since).catch(() => new Map());
+  const since = () => new Date(Date.now() - 86400000).toISOString();
+  if (c) {
+    if (!c.recomputing) {
+      c.recomputing = true;
+      store.probeStats(orgId, since())
+        .then((map) => statsCache.set(key, { at: Date.now(), map }))
+        .catch(() => { const cur = statsCache.get(key); if (cur) cur.at = Date.now(); })
+        .finally(() => { const cur = statsCache.get(key); if (cur) cur.recomputing = false; });
+    }
+    return c.map;
+  }
+  const map = await store.probeStats(orgId, since()).catch(() => new Map());
   statsCache.set(key, { at: Date.now(), map });
   return map;
 }
