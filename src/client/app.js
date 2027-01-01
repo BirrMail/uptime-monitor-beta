@@ -117,13 +117,19 @@
   }
 
   // ── toasts ───────────────────────────────────────────────────────────────────
+  // New toast system (track 2-b): icon disc, message, close button and a timed
+  // progress hairline. Signature kept — toast(msg, kind, ms) — so every call
+  // site keeps working unchanged.
   function toast(msg, kind = 'ok', ms = 4200) {
     const el = document.createElement('div');
     el.className = `toast${kind === 'error' ? ' error' : kind === 'warn' ? ' warn' : ''}`;
     el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
-    el.textContent = String(msg);
+    const glyph = kind === 'ok' ? '\u2713' : '!';
+    el.innerHTML = `<span class="t-ico" aria-hidden="true">${glyph}</span><span class="t-msg">${esc(String(msg))}</span><button class="t-x" aria-label="Dismiss notification">\u00D7</button>`;
+    el.style.setProperty('--toast-ms', `${ms}ms`); // progress hairline duration (CSS)
+    el.querySelector('.t-x').addEventListener('click', () => el.remove());
     toastsEl.appendChild(el);
-    setTimeout(() => el.remove(), ms);
+    setTimeout(() => { el.classList.add('t-out'); setTimeout(() => el.remove(), 260); }, ms);
   }
 
   // ── theme ────────────────────────────────────────────────────────────────────
@@ -221,7 +227,7 @@
     return `<span class="chip green">${esc(m.type)}</span> <span class="mono kv">${detail}</span>`;
   }
   function emptyState(icon, title, sub, ctaHtml = '') {
-    return `<div class="empty"><div style="opacity:.6;margin-bottom:6px">${ico(icon, 26)}</div><b>${esc(title)}</b><p class="kv" style="margin:6px 0 0">${esc(sub)}</p>${ctaHtml}</div>`;
+    return `<div class="empty"><div class="e-ico" aria-hidden="true">${ico(icon, 22)}</div><b>${esc(title)}</b><p class="kv" style="margin:6px 0 0">${esc(sub)}</p>${ctaHtml}</div>`;
   }
   function skeleton(n = 3) { return Array.from({ length: n }, () => '<div class="skeleton"></div>').join(''); }
   function errorBanner(msg, retryHash) {
@@ -311,8 +317,24 @@
     try { health = await fetch('/healthz').then((r) => r.json()); } catch { /* offline */ }
     app.innerHTML = `
     <div class="auth-wrap">
-      <div class="auth-card">
-        <div class="logo" style="margin-bottom:14px"><span class="mark">${ico('pulse', 14)}</span> Uptime Monitor</div>
+      <div class="auth-duo">
+        <aside class="auth-side" aria-hidden="true">
+          <div class="auth-side-in">
+            <div class="logo" style="color:var(--ink)"><span class="mark">${ico('pulse', 14)}</span> Uptime Monitor</div>
+            <h2 class="auth-side-h">Every service, watched. Every outage, told.</h2>
+            <ul class="auth-side-list">
+              <li>Probes every 10 to 60 seconds across HTTP, keyword, TCP, SSL, DNS and heartbeats.</li>
+              <li>Incidents open, alert and resolve themselves — with updates and post-mortems.</li>
+              <li>90-day public status pages your customers can subscribe to.</li>
+              <li>SLA percentiles, team roles, audit log and scoped API keys.</li>
+            </ul>
+            <p class="auth-side-foot">Scrypt-hashed credentials · TOTP 2FA · signed webhooks</p>
+          </div>
+        </aside>
+        <div class="auth-card">
+        <div class="logo" style="margin-bottom:16px"><span class="mark">${ico('pulse', 14)}</span> Uptime Monitor</div>
+        <h2 class="auth-title">${authMode === 'signup' ? 'Create your organization' : 'Welcome back'}</h2>
+        <p class="auth-sub">${authMode === 'signup' ? 'Set up an organization, invite your team and publish your first status page in minutes. New organizations are reviewed by the platform administrator before monitoring starts.' : 'Sign in to your monitoring workspace.'}</p>
         <div class="auth-tabs" role="tablist">
           <button role="tab" aria-selected="${authMode === 'login'}" class="${authMode === 'login' ? 'active' : ''}" data-mode="login">Sign in</button>
           <button role="tab" aria-selected="${authMode === 'signup'}" class="${authMode === 'signup' ? 'active' : ''}" data-mode="signup">Create org</button>
@@ -330,6 +352,7 @@
         </form>
         <p class="auth-links"><a href="/">← Back to the homepage</a></p>
         <p class="store-note">${health ? esc(`v${health.version} · store: ${health.store?.provider}${health.store?.memory ? ' (in-memory, ephemeral)' : ''}`) : 'server unreachable — retry shortly'}</p>
+        </div>
       </div>
     </div>`;
     app.querySelectorAll('.auth-tabs button').forEach((b) => b.addEventListener('click', () => {
@@ -396,6 +419,11 @@
       out += `<a class="nav-item" href="/kiosk" target="_blank" rel="noopener"><span class="ico">${ico('grid')}</span>Kiosk wall</a>`;
       return out;
     })();
+    const navFoot = S.me?.org ? `
+      <div class="nav-foot">
+        <div style="font-weight:750;font-size:12.5px;letter-spacing:-.01em">${esc(S.me.org.name ?? 'Organization')}</div>
+        <div class="kv" style="margin-top:2px">${esc(S.me.billing?.planName ?? S.me.user?.role ?? '')} · ${esc(S.me.user?.email ?? '')}</div>
+      </div>` : '';
     app.innerHTML = `
     <div class="shell">
       <div id="broadcast-root"></div>
@@ -410,7 +438,7 @@
         <button class="btn ghost sm" id="logout-btn" aria-label="Sign out" title="Sign out">${ico('logout', 14)}</button>
       </header>
       <div class="frame">
-        <nav class="sidebar" id="sidebar" aria-label="Main">${navHtml}</nav>
+        <nav class="sidebar" id="sidebar" aria-label="Main">${navHtml}${navFoot}</nav>
         <main class="main" id="main" tabindex="-1"></main>
       </div>
     </div>`;
@@ -1682,17 +1710,19 @@
   // ═════════════════════════════ PENDING APPROVAL (G2) ═════════════════════════
   function renderPending() {
     const approval = S.me?.org?.approval ?? 'pending';
+    const reason = S.me?.org?.rejectionReason ?? null;
     const copy = {
-      pending: ['Awaiting platform approval', 'Your organization was created and is queued for approval by the platform administrator. Monitoring unlocks the moment it is approved — this page checks automatically.'],
+      pending: ['Awaiting platform approval', 'Your organization was created and is queued for approval by the platform administrator. Monitoring unlocks the moment it is approved — this page checks automatically, and a live stream notifies it the second the decision lands.'],
       suspended: ['Organization suspended', 'A platform administrator has suspended this organization. Contact the platform operator to restore access.'],
       rejected: ['Organization not approved', 'This organization was not approved for use of the platform. Contact the platform operator for details.'],
     }[approval] ?? ['Awaiting platform approval', 'Your organization is queued for review.'];
     app.innerHTML = `
     <div class="pending-wrap">
       <div class="pending-card">
-        <div class="pending-icon">${approval === 'pending' ? '\u23F3' : '\u26A0'}</div>
+        <div class="pending-icon">${approval === 'pending' ? '\u2026' : '!'}</div>
         <h2 style="font-size:20px">${esc(copy[0])}</h2>
         <p class="kv" style="margin:10px 0 0">${esc(copy[1])}</p>
+        ${reason ? `<div class="banner warn" style="margin-top:14px;text-align:left"><b>Reason:</b> ${esc(reason)}</div>` : ''}
         <div class="kv" style="margin:14px 0;display:grid;gap:2px">
           <span>org <b style="color:var(--ink)">${esc(S.me?.org?.name ?? '—')}</b></span>
           <span>signed in as <b style="color:var(--ink)">${esc(S.me?.user?.email ?? '—')}</b></span>
