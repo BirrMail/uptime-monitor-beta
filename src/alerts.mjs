@@ -11,6 +11,7 @@ function targetOf(m) {
   if (m.type === 'ssl') return `ssl://${m.host}:${m.port || 443}`;
   if (m.type === 'dns') return `dns:${m.dnsRecordType || 'A'}/${m.host}`;
   if (m.type === 'heartbeat') return `heartbeat (grace ${m.graceSec ?? 300}s)`;
+  if (m.type === 'domain') return `domain ${m.host} (RDAP)`;
   return String(m.url || m.host || '');
 }
 
@@ -81,6 +82,43 @@ export function createAlertRouter({ store, log = () => {} } = {}) {
     return out;
   }
 
+  // Repeat policy (track 2-b): while an incident stays OPEN, channels with a
+  // reNotifySec > 0 re-send the down alert at most once per interval. The
+  // per-channel last-alert time rides on the incident doc (alertLog) so it
+  // survives restarts and stays honest across the fan-out.
+  async function reNotifyIfDue(m, incident) {
+    if (!incident || incident.status === 'resolved') return [];
+    const log = new Map((incident.alertLog ?? []).map((e) => [String(e.channelId), e.at]));
+    const out = [];
+    let changed = false;
+    for (const channel of await channelsFor(m.orgId)) {
+      if (channel.enabled === false) continue;
+      const every = clampSec(channel.reNotifySec);
+      if (!every) continue;
+      const last = log.get(String(channel.id));
+      const due = !last || Date.now() - Date.parse(last) >= every * 1000;
+      if (!due) continue;
+      const payload = alertPayload(m, incident, 'down');
+      let rec;
+      if (inQuietHours(channel)) {
+        rec = { ok: true, skipped: 'quiet_hours' };
+      } else {
+        const res = await deliver(channel, payload);
+        rec = { ok: res.ok === true, error: res.error ?? null, status: res.status ?? null };
+      }
+      await recordDelivery(m.orgId, channel, m, incident, 'renotify', rec);
+      log.set(String(channel.id), new Date().toISOString());
+      changed = true;
+      out.push({ channelId: channel.id, channelName: channel.name, ...rec });
+    }
+    if (changed) {
+      await store.update('incidents', incident.id, { alertLog: [...log.entries()].map(([channelId, at]) => ({ channelId, at })) }).catch(() => {});
+    }
+    return out;
+  }
+
+  const clampSec = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 86400) : 0; };
+
   async function testChannel(channel) {
     const res = await deliver(channel, alertPayload({ name: channel.name }, null, 'test'));
     const rec = { ok: res.ok === true, error: res.error ?? null, status: res.status ?? null };
@@ -89,5 +127,5 @@ export function createAlertRouter({ store, log = () => {} } = {}) {
     return rec;
   }
 
-  return { deliverForMonitor, testChannel, inQuietHours };
+  return { deliverForMonitor, reNotifyIfDue, testChannel, inQuietHours };
 }

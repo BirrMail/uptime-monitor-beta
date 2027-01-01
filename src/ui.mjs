@@ -288,7 +288,7 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime monitoring and status page
     <div class="mk-foot-brand">
       <a class="logo" href="/"><span class="mark">${MARK_SVG}</span> Uptime Monitor</a>
       <p class="kv">Enterprise uptime monitoring with a zero-dependency probe engine, honest status pages and complete incident workflows. White-first enterprise UI, official green palette, dark mode everywhere.</p>
-      <div class="mk-foot-badges"><span class="chip">6 monitor types</span><span class="chip">6 alert channels</span><span class="chip">90-day history</span><span class="chip">SSE realtime</span><span class="chip">RSS feeds</span></div>
+      <div class="mk-foot-badges"><span class="chip">7 monitor types</span><span class="chip">6 alert channels</span><span class="chip">90-day history</span><span class="chip">SSE realtime</span><span class="chip">RSS feeds</span></div>
     </div>
     <div class="mk-foot-col"><h4>Product</h4><a href="#features">Features</a><a href="#how">How it works</a><a href="#compare">Compare</a><a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="/app">Dashboard</a><a href="/kiosk">Kiosk NOC wall</a></div>
     <div class="mk-foot-col"><h4>Developers</h4><a href="/openapi.json" target="_blank" rel="noopener">OpenAPI surface</a><a href="/healthz" target="_blank" rel="noopener">Platform health</a><a href="/echo" target="_blank" rel="noopener">Webhook echo</a><a href="/docs/badges">Badge reference</a><a href="/app#/settings">API keys</a></div>

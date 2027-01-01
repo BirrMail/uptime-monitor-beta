@@ -223,7 +223,7 @@
     return (tags ?? []).length ? `<div class="tag-list">${tags.map((t) => `<span class="chip">${esc(t)}</span>`).join('')}</div>` : '';
   }
   function typeChip(m) {
-    const detail = m.type === 'tcp' ? `${esc(m.host)}:${esc(m.port)}` : m.type === 'ssl' ? `${esc(m.host)}:${esc(m.port ?? 443)}` : m.type === 'dns' ? `${esc(m.dnsRecordType || 'A')} ${esc(m.host)}` : m.type === 'heartbeat' ? `grace ${esc(m.graceSec ?? 300)}s` : esc(truncate(m.url || '', 48));
+    const detail = m.type === 'tcp' ? `${esc(m.host)}:${esc(m.port)}` : m.type === 'ssl' ? `${esc(m.host)}:${esc(m.port ?? 443)}` : m.type === 'dns' ? `${esc(m.dnsRecordType || 'A')} ${esc(m.host)}` : m.type === 'domain' ? `RDAP ${esc(m.host)}` : m.type === 'heartbeat' ? `grace ${esc(m.graceSec ?? 300)}s` : esc(truncate(m.url || '', 48));
     return `<span class="chip green">${esc(m.type)}</span> <span class="mono kv">${detail}</span>`;
   }
   function emptyState(icon, title, sub, ctaHtml = '') {
@@ -252,6 +252,19 @@
           applyIncident(inc);
           if (inc.status === 'resolved') toast(`Recovered: ${inc.monitorName}`, 'ok');
           else if (inc.status === 'open') toast(`Incident: ${inc.summary || inc.monitorName}`, 'error', 6000);
+        } catch { /* malformed frame ignored */ }
+      });
+      // Org-level events (track 2-b): approval decisions, suspensions and
+      // billing confirmations refresh the session live so the waiting room
+      // flips the moment the platform admin decides.
+      es.addEventListener('org', (ev) => {
+        try {
+          const evt = JSON.parse(ev.data);
+          if (evt.event === 'org.approve' || evt.event === 'org.activate') toast('Organization approved — unlocking your workspace', 'ok', 6000);
+          else if (evt.event === 'org.reject') toast('Organization was not approved', 'error', 6000);
+          else if (evt.event === 'org.suspend') toast('Organization suspended by the platform operator', 'warn', 6000);
+          else if (evt.event === 'billing.subscription_active') toast(`Subscription active — ${evt.plan ?? ''}`, 'ok', 6000);
+          recheckPending();
         } catch { /* malformed frame ignored */ }
       });
     } catch { /* EventSource unavailable — polling fallback still works */ }
@@ -636,7 +649,7 @@
   }
 
   // ── monitor create/edit modal (all six types) ────────────────────────────────
-  const MON_TYPES = ['http', 'keyword', 'tcp', 'ssl', 'dns', 'heartbeat'];
+  const MON_TYPES = ['http', 'keyword', 'tcp', 'ssl', 'dns', 'heartbeat', 'domain'];
   function monitorModal(existing) {
     if (!isAdmin()) { toast('admin role required', 'error'); return; }
     const vals = existing ? {
@@ -644,16 +657,18 @@
       headers: existing.headers ? Object.entries(existing.headers).map(([k, v]) => `${k}: ${v}`).join('\n') : '',
       body: existing.body ?? '', expectedStatus: `${existing.expectMin ?? 200}-${existing.expectMax ?? 299}`,
       keyword: existing.keyword ?? '', keywordInverted: !!existing.keywordInverted,
+      jsonPath: existing.jsonPath ?? '', jsonExpected: existing.jsonExpected ?? '',
       host: existing.host ?? '', port: existing.port ?? '', sslMinDaysLeft: existing.sslMinDaysLeft ?? 21,
+      domainMinDaysLeft: existing.domainMinDaysLeft ?? 30,
       dnsRecordType: existing.dnsRecordType ?? 'A', dnsExpectedValues: (existing.dnsExpectedValues ?? []).join(', '),
       graceSec: existing.graceSec ?? 300, intervalSec: existing.intervalSec ?? 60, timeoutSec: existing.timeoutSec ?? 10,
       maxRetries: existing.maxRetries ?? 0, slaTargetPct: existing.slaTargetPct ?? '', groupName: existing.groupName ?? '',
       tags: (existing.tags ?? []).join(', '), paused: !!existing.paused,
     } : {
       name: '', type: 'http', url: '', method: 'GET', headers: '', body: '', expectedStatus: '200-299',
-      keyword: '', keywordInverted: false, host: '', port: '', sslMinDaysLeft: 21, dnsRecordType: 'A',
-      dnsExpectedValues: '', graceSec: 300, intervalSec: 60, timeoutSec: 10, maxRetries: 0, slaTargetPct: '',
-      groupName: '', tags: '', paused: false,
+      keyword: '', keywordInverted: false, jsonPath: '', jsonExpected: '', host: '', port: '', sslMinDaysLeft: 21,
+      dnsRecordType: 'A', dnsExpectedValues: '', graceSec: 300, domainMinDaysLeft: 30, intervalSec: 60, timeoutSec: 10,
+      maxRetries: 0, slaTargetPct: '', groupName: '', tags: '', paused: false,
     };
     const { root, close } = openModal('', { wide: true });
     function typeFields(t, v) {
@@ -671,6 +686,13 @@
       ${t === 'keyword' ? `
         <label for="mm-keyword">Keyword to find in body</label><input id="mm-keyword" value="${esc(v.keyword)}" placeholder="healthy">
         <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="mm-kwinv" style="width:auto" ${v.keywordInverted ? 'checked' : ''}> Invert match (down when keyword IS present)</label>
+      ` : ''}
+      ${hs ? `
+        <div class="form-row">
+          <div><label for="mm-jsonpath">JSON-path assertion (optional)</label><input id="mm-jsonpath" value="${esc(v.jsonPath ?? '')}" placeholder="status.state"></div>
+          <div><label for="mm-jsonexp">JSON expected substring (optional)</label><input id="mm-jsonexp" value="${esc(v.jsonExpected ?? '')}" placeholder="ok"></div>
+        </div>
+        <p class="kv">When set, the response body is parsed as JSON and the dot path must resolve — with an expected substring it must contain it. Pair with /healthz-style JSON APIs.</p>
       ` : ''}
       ${t === 'tcp' ? `
         <div class="form-row">
@@ -693,6 +715,11 @@
         <label for="mm-grace">Grace period before the monitor is considered DOWN (seconds)</label><input id="mm-grace" type="number" min="10" max="86400" value="${esc(v.graceSec)}">
         ${existing?.heartbeatToken ? `<p class="kv">Token: <code class="inline">${esc(existing.heartbeatToken)}</code> <button class="btn ghost sm" data-copy-token>${ico('copy', 12)}</button></p>
         <p class="kv">Point your cron at <code class="inline">POST ${esc(origin())}/heartbeat/${esc(existing.heartbeatToken)}</code></p>` : '<p class="kv">A push token is generated when the monitor is created.</p>'}` : ''}
+      ${t === 'domain' ? `
+        <label for="mm-host">Domain</label><input id="mm-host" value="${esc(v.host)}" placeholder="example.com">
+        <label for="mm-domaindays">Alert when the domain expires within (days)</label><input id="mm-domaindays" type="number" min="1" max="365" value="${esc(v.domainMinDaysLeft ?? 30)}">
+        <p class="kv">Expiry rides RDAP over HTTPS (registry-authoritative). Works for .com, .net, .org, .dev and every registry that runs RDAP.</p>
+      ` : ''}
       `;
     }
     function formHtml(v) {
@@ -736,11 +763,13 @@
       if (t === 'http' || t === 'keyword') {
         v.url = g('mm-url')?.value; v.method = g('mm-method')?.value; v.expectedStatus = g('mm-exp')?.value;
         v.headers = g('mm-headers')?.value; const b = g('mm-body'); if (b) v.body = b.value;
+        v.jsonPath = g('mm-jsonpath')?.value ?? ''; v.jsonExpected = g('mm-jsonexp')?.value ?? '';
       }
       if (t === 'keyword') { v.keyword = g('mm-keyword')?.value; v.keywordInverted = g('mm-kwinv')?.checked; }
-      if (t === 'tcp' || t === 'ssl' || t === 'dns') v.host = g('mm-host')?.value;
+      if (t === 'tcp' || t === 'ssl' || t === 'dns' || t === 'domain') v.host = g('mm-host')?.value;
       if (t === 'tcp' || t === 'ssl') v.port = g('mm-port')?.value;
       if (t === 'ssl') v.sslMinDaysLeft = g('mm-ssldays')?.value;
+      if (t === 'domain') v.domainMinDaysLeft = g('mm-domaindays')?.value;
       if (t === 'dns') { v.dnsRecordType = g('mm-dnstype')?.value; v.dnsExpectedValues = g('mm-dnsexp')?.value; }
       if (t === 'heartbeat') v.graceSec = g('mm-grace')?.value;
       return v;
@@ -763,12 +792,14 @@
       const t = v.type;
       if (t === 'http' || t === 'keyword') {
         body.url = v.url; body.method = v.method; body.headers = v.headers; body.expectedStatus = v.expectedStatus;
+        body.jsonPath = v.jsonPath || ''; body.jsonExpected = v.jsonExpected || '';
         if (t === 'keyword') { body.keyword = v.keyword; body.keywordInverted = v.keywordInverted; }
         if (v.body && ['POST', 'PUT'].includes(String(v.method).toUpperCase())) body.body = v.body;
       }
-      if (t === 'tcp' || t === 'ssl' || t === 'dns') body.host = v.host;
+      if (t === 'tcp' || t === 'ssl' || t === 'dns' || t === 'domain') body.host = v.host;
       if (t === 'tcp' || t === 'ssl') body.port = v.port;
       if (t === 'ssl') body.sslMinDaysLeft = v.sslMinDaysLeft;
+      if (t === 'domain') body.domainMinDaysLeft = v.domainMinDaysLeft;
       if (t === 'dns') { body.dnsRecordType = v.dnsRecordType; body.dnsExpectedValues = v.dnsExpectedValues; }
       if (t === 'heartbeat') body.graceSec = v.graceSec;
       const saveBtn = modal.querySelector('#mm-save');
@@ -776,9 +807,10 @@
       try {
         if (existing) {
           const patch = { ...body };
-          if (t !== 'http' && t !== 'keyword') { delete patch.url; delete patch.method; delete patch.headers; delete patch.body; delete patch.expectedStatus; }
+          if (t !== 'http' && t !== 'keyword') { delete patch.url; delete patch.method; delete patch.headers; delete patch.body; delete patch.expectedStatus; delete patch.jsonPath; delete patch.jsonExpected; }
           if (t !== 'keyword') { delete patch.keyword; delete patch.keywordInverted; }
           if (t !== 'ssl') delete patch.sslMinDaysLeft;
+          if (t !== 'domain') delete patch.domainMinDaysLeft;
           if (t !== 'dns') { delete patch.dnsRecordType; delete patch.dnsExpectedValues; }
           if (t !== 'heartbeat') delete patch.graceSec;
           if (t === 'tcp') delete patch.sslMinDaysLeft;
@@ -1081,7 +1113,7 @@
   }
   function channelModal(existing) {
     if (!isAdmin()) { toast('admin role required', 'error'); return; }
-    const v = existing ?? { name: '', type: 'webhook', target: '', secret: '', botToken: '', chatId: '', quietStart: '', quietEnd: '', enabled: true };
+    const v = existing ?? { name: '', type: 'webhook', target: '', secret: '', botToken: '', chatId: '', quietStart: '', quietEnd: '', reNotifySec: 0, enabled: true };
     const { root, close } = openModal(`
       <div class="modal-head"><h3>${existing ? `Edit channel — ${esc(existing.name)}` : 'New alert channel'}</h3><button class="x-btn" aria-label="Close">${ico('x')}</button></div>
       <form id="ch-form">
@@ -1095,6 +1127,10 @@
           <div><label for="ch-qe">Quiet until (HH:MM)</label><input id="ch-qe" type="time" value="${esc(v.quietEnd)}"></div>
         </div>
         <p class="kv">During quiet hours alerts for this channel are skipped (logged honestly as skipped) instead of delivered.</p>
+        <div class="form-row">
+          <div><label for="ch-renotify">Repeat alert while an incident stays open (seconds)</label><input id="ch-renotify" type="number" min="0" max="86400" value="${esc(v.reNotifySec ?? 0)}"></div>
+        </div>
+        <p class="kv">Repeat policy (escalation): 0 sends one alert per incident; a value like 900 re-sends the down alert to this channel every 15 minutes until the incident resolves. Quiet hours still apply to repeats.</p>
         <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="ch-enabled" style="width:auto" ${v.enabled !== false ? 'checked' : ''}> Enabled</label>
         <div class="form-error" id="ch-err" role="alert" hidden></div>
         <div class="form-actions">
@@ -1134,6 +1170,7 @@
       const body = {
         name: g('ch-name').value, type: t,
         quietStart: g('ch-qs').value, quietEnd: g('ch-qe').value,
+        reNotifySec: Math.max(0, Math.min(86400, Number(g('ch-renotify').value) || 0)),
         enabled: g('ch-enabled').checked,
       };
       if (t === 'webhook') { body.target = g('ch-target').value; body.secret = g('ch-secret').value; }
@@ -1497,6 +1534,15 @@
             ${u.totpEnabled ? '<button class="btn danger sm" id="tfa-disable">Disable 2FA</button>' : '<button class="btn sm" id="tfa-setup">Set up 2FA</button>'}
           </div>
         </div>
+        ${isAdmin() ? `
+        <div class="card">
+          <h3>Weekly executive digest</h3>
+          <p class="kv">Every Monday morning the owner receives a plain-text summary: fleet state, rolling 24h uptime per monitor, incidents opened and resolved in the last 7 days, and the current plan.</p>
+          <div class="form-actions" style="justify-content:flex-start">
+            <label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" id="digest-toggle" style="width:auto"> Email me the weekly digest</label>
+          </div>
+          <p class="copy-hint" id="digest-state">checking…</p>
+        </div>` : ''}
         <div class="card">
           <h3>Active sessions</h3>
           <div id="sess-body" class="kv">loading…</div>
@@ -1528,6 +1574,20 @@
     const tfaBtn = $('#tfa-setup'); if (tfaBtn) tfaBtn.addEventListener('click', twoFaSetupModal);
     const tfaDis = $('#tfa-disable'); if (tfaDis) tfaDis.addEventListener('click', twoFaDisableModal);
     const keyNew = $('#key-new'); if (keyNew) keyNew.addEventListener('click', keyModal);
+    const digestToggle = $('#digest-toggle');
+    if (digestToggle) {
+      api('/api/org/digest').then((r) => {
+        digestToggle.checked = r.digestWeekly === true;
+        const st = $('#digest-state');
+        if (st) st.textContent = r.lastSentAt ? `last digest sent ${fmtAgo(r.lastSentAt)}` : 'no digest sent yet';
+      }).catch(() => { const st = $('#digest-state'); if (st) st.textContent = 'digest state unavailable'; });
+      digestToggle.addEventListener('change', async () => {
+        try {
+          const r = await api('/api/org/digest', { method: 'POST', body: { enabled: digestToggle.checked } });
+          toast(r.digestWeekly ? 'Weekly digest enabled' : 'Weekly digest disabled');
+        } catch (e) { toast(e.message, 'error'); digestToggle.checked = !digestToggle.checked; }
+      });
+    }
     paintSessions();
     if (isAdmin()) { paintKeys(); paintDeliveries(); }
   }
@@ -1739,6 +1799,10 @@
     </div>`;
     document.getElementById('pend-refresh').addEventListener('click', recheckPending);
     document.getElementById('pend-logout').addEventListener('click', doLogout);
+    // Track 2-b: the waiting room rides the same SSE realtime hub — the org
+    // event fires the moment the platform admin decides, so the flip is live
+    // instead of waiting for the 20s poll.
+    sseConnect();
   }
   async function recheckPending() {
     try {
@@ -1953,16 +2017,18 @@
           <div><div class="kv">auto-renew</div><div><b style="color:var(--ink)">${sub.autoRenew === false ? 'off' : 'on'}</b></div></div>
           ${sub.status === 'active' && sub.autoRenew !== false ? `<div style="flex:1"></div><button class="btn ghost sm" id="bl-cancel">Cancel renewal</button>` : ''}
         </div>` : '<p class="kv">No subscription yet — you are on the free legacy tier with no limits. Choose a plan below to support the platform and unlock higher limits.</p>'}
+        ${d.pendingPlan ? `<div class="banner info" style="margin-top:12px">Downgrade to <b>${esc(d.pendingPlan.name ?? '')}</b> is scheduled to take effect ${esc(String(d.pendingEffective ?? '').slice(0, 10) || 'at period end')}. <button class="btn ghost sm" id="bl-undo-downgrade" style="margin-left:8px">Undo</button></div>` : ''}
         ${!d.billingConfigured ? '<div class="banner warn" style="margin-top:12px">Checkout is not configured on this deployment (missing gateway keys in env) — plans can still be viewed and the free tier activated.</div>' : ''}
       </div>
       <div class="grid" style="margin-top:14px">${plans.map((p) => {
         const current = sub && sub.planId === p.id && sub.status === 'active';
+        const cheaper = sub && sub.status === 'active' && Number(p.priceMonthly) < Number(sub.amount ?? 0);
         return `<div class="card price-card ${current ? 'featured' : ''}">
           <div style="display:flex;justify-content:space-between;align-items:center"><h3>${esc(p.name)}</h3>${current ? '<span class="chip green">current</span>' : ''}</div>
           <div class="price">${Number(p.priceMonthly) === 0 ? 'Free' : `$${Number(p.priceMonthly)}`}<small>${Number(p.priceMonthly) === 0 ? '' : ' / month'}</small></div>
           <p class="kv" style="margin:0">${esc(p.maxMonitors)} monitors · ${esc(p.minIntervalSec)}s interval</p>
           <ul>${(p.features ?? []).map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
-          ${current ? '' : `<button class="btn ${Number(p.priceMonthly) === 0 ? 'ghost' : ''}" data-plan="${esc(p.id)}" style="margin-top:14px">${Number(p.priceMonthly) === 0 ? 'Activate free tier' : 'Choose plan'}</button>`}
+          ${current ? '' : cheaper ? `<button class="btn ghost" data-downgrade="${esc(p.id)}" style="margin-top:14px">Schedule downgrade</button><p class="copy-hint" style="margin-top:6px">Takes effect at period end — no charge now.</p>` : `<button class="btn ${Number(p.priceMonthly) === 0 ? 'ghost' : ''}" data-plan="${esc(p.id)}" style="margin-top:14px">${Number(p.priceMonthly) === 0 ? 'Activate free tier' : 'Choose plan'}</button>`}
         </div>`;
       }).join('')}</div>
       <div class="card invoices" style="margin-top:14px">
@@ -2000,6 +2066,19 @@
       const ok = await confirmDialog({ title: 'Cancel auto-renewal?', body: 'Service continues until the end of the paid period; the subscription then expires.', okLabel: 'Cancel renewal', danger: true });
       if (!ok) return;
       try { await api('/api/billing/cancel', { method: 'POST' }); toast('Auto-renewal cancelled'); renderBilling(); }
+      catch (e) { toast(e.message, 'error'); }
+    });
+    body.querySelectorAll('[data-downgrade]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const r = await api('/api/billing/downgrade', { method: 'POST', body: { planId: b.dataset.downgrade } });
+        toast(`Downgrade scheduled — effective ${String(r.effective ?? '').slice(0, 10) || 'at period end'}`);
+        renderBilling();
+      } catch (e) { toast(e.message, 'error'); b.disabled = false; }
+    }));
+    const undoBtn = document.getElementById('bl-undo-downgrade');
+    if (undoBtn) undoBtn.addEventListener('click', async () => {
+      try { await api('/api/billing/downgrade', { method: 'DELETE' }); toast('Scheduled downgrade cancelled'); renderBilling(); }
       catch (e) { toast(e.message, 'error'); }
     });
   }

@@ -584,6 +584,104 @@ try {
     ok(react.status === 200, 'user reactivate works');
   }
 
+  section('2-b: JSON-path monitor assertion against /healthz');
+  {
+    const mk = await jfetch('/api/monitors', { method: 'POST', cookie, body: { name: 'JSON assertion', type: 'http', url: `${BASE}/healthz`, intervalSec: 10, jsonPath: 'status', jsonExpected: 'ok' } });
+    ok(mk.status === 201 && mk.json.jsonPath === 'status', '2-b: jsonPath monitor created');
+    const jpId = mk.json.id;
+    const det = await waitFor(async () => {
+      const d = await jfetch(`/api/monitors/${jpId}`, { cookie });
+      return d.json?.probes?.length ? d.json : null;
+    }, { timeoutMs: 30000, label: 'jsonPath probe result' });
+    ok(det.monitor.lastOk === true, `2-b: jsonPath assertion passed (${det.probes[0]?.latencyMs}ms)`);
+    const bad = await jfetch('/api/monitors', { method: 'POST', cookie, body: { name: 'bad jsonpath', type: 'http', url: `${BASE}/healthz`, jsonPath: 'status; DROP' } });
+    ok(bad.status === 400, '2-b: invalid jsonPath rejected');
+    const domNoHost = await jfetch('/api/monitors', { method: 'POST', cookie, body: { name: 'domain', type: 'domain' } });
+    ok(domNoHost.status === 400 && String(domNoHost.json?.error?.message).includes('host'), '2-b: domain monitor requires a host');
+    const domOk = await jfetch('/api/monitors', { method: 'POST', cookie, body: { name: 'Domain expiry', type: 'domain', host: 'example.com', domainMinDaysLeft: 5, intervalSec: 60 } });
+    ok(domOk.status === 201 && domOk.json.type === 'domain' && domOk.json.domainMinDaysLeft === 5, '2-b: domain expiry monitor accepted (RDAP radar)');
+    await jfetch(`/api/monitors/${domOk.json.id}`, { method: 'DELETE', cookie });
+    await jfetch(`/api/monitors/${jpId}`, { method: 'DELETE', cookie });
+  }
+
+  section('2-b: channel repeat policy (re-notify)');
+  {
+    const ch = await jfetch('/api/channels', { method: 'POST', cookie, body: { name: 'Repeat webhook', type: 'webhook', target: `${BASE}/echo`, reNotifySec: 900 } });
+    ok(ch.status === 201 && ch.json.reNotifySec === 900, '2-b: channel created with 900s re-notify policy');
+    const badRe = await jfetch('/api/channels', { method: 'POST', cookie, body: { name: 'bad repeat', type: 'webhook', target: `${BASE}/echo`, reNotifySec: 90000 } });
+    ok(badRe.status === 400, '2-b: reNotifySec above 86400 rejected');
+    await jfetch(`/api/channels/${ch.json.id}`, { method: 'DELETE', cookie });
+  }
+
+  section('2-b: weekly digest toggle');
+  {
+    const on = await jfetch('/api/org/digest', { method: 'POST', cookie, body: { enabled: true } });
+    ok(on.status === 200 && on.json.digestWeekly === true, '2-b: weekly digest enabled');
+    const get = await jfetch('/api/org/digest', { cookie });
+    ok(get.status === 200 && get.json.digestWeekly === true, '2-b: digest state readable');
+    const off = await jfetch('/api/org/digest', { method: 'POST', cookie, body: { enabled: false } });
+    ok(off.json.digestWeekly === false, '2-b: weekly digest disabled again');
+  }
+
+  section('2-b: reject with reason + password reset + admin ledger/health/plan CRUD');
+  {
+    // second org: signed up, approved, then rejected with a stated reason
+    const EMAIL2 = `smoke2-${Date.now()}@example.com`;
+    const su2 = await jfetch('/auth/signup', { method: 'POST', body: { orgName: 'Reject Org', name: 'Second Owner', email: EMAIL2, password: 'Bismillah-smoke-2' } });
+    ok(su2.status === 201, '2-b: second org created (pending)');
+    const cookie2 = (su2.res.headers.getSetCookie?.() ?? []).find((c) => c.startsWith('um_sess='))?.split(';')[0] ?? '';
+    const adminList2 = await jfetch('/api/admin/orgs', { cookie: adminCookie });
+    const org2 = (adminList2.json?.data ?? []).find((o) => o.ownerEmail === EMAIL2);
+    ok(!!org2, '2-b: second org appears for the admin');
+    const rej = await jfetch(`/api/admin/orgs/${org2.id}/reject`, { method: 'POST', cookie: adminCookie, body: { reason: 'Incomplete organization profile' } });
+    ok(rej.status === 200 && rej.json.org?.approval === 'rejected' && rej.json.org?.rejectionReason === 'Incomplete organization profile', '2-b: reject stores the stated reason');
+    const relog = await jfetch('/auth/login', { method: 'POST', body: { email: EMAIL2, password: 'Bismillah-smoke-2' } });
+    ok(relog.status === 403 && relog.json?.error?.code === 'ORG_REJECTED' && String(relog.json?.error?.message).includes('Incomplete organization profile'), '2-b: rejected org login honestly carries the stated reason');
+    // admin ledger + health + realtime
+    const invs = await jfetch('/api/admin/invoices', { cookie: adminCookie });
+    ok(invs.status === 200 && Array.isArray(invs.json.data), '2-b: admin invoice ledger readable');
+    const health = await jfetch('/api/admin/health', { cookie: adminCookie });
+    ok(health.status === 200 && health.json.status === 'ok' && typeof health.json.engine?.scheduled === 'number', '2-b: admin system health reports engine + store');
+    const adminRt = await waitFor(async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      try {
+        const res = await fetch(`${BASE}/api/admin/rt`, { headers: { cookie: adminCookie }, signal: ctrl.signal });
+        const reader = res.body.getReader();
+        const { value } = await reader.read();
+        const text = new TextDecoder().decode(value ?? new Uint8Array());
+        return text.includes('event: hello') && text.includes('platform-admin') ? text : null;
+      } catch { return null; }
+      finally { clearTimeout(timer); ctrl.abort(); }
+    }, { timeoutMs: 10000, label: 'admin SSE hello frame' });
+    ok(!!adminRt, '2-b: /api/admin/rt streams the admin realtime hello');
+    const adminRtNoAuth = await fetch(`${BASE}/api/admin/rt`);
+    ok(adminRtNoAuth.status === 401, '2-b: admin realtime requires the admin session');
+    // plan CRUD
+    const created = await jfetch('/api/admin/plans', { method: 'POST', cookie: adminCookie, body: { name: 'Smoke Scale', priceMonthly: 41, maxMonitors: 120, minIntervalSec: 30, currency: 'USD', features: ['custom'], sortOrder: 9, enabled: false } });
+    ok(created.status === 201 && created.json.id?.startsWith('plan_'), '2-b: admin creates a custom plan (201)');
+    const patched = await jfetch(`/api/admin/plans/${created.json.id}`, { method: 'PATCH', cookie: adminCookie, body: { priceMonthly: 39 } });
+    ok(patched.status === 200 && patched.json.priceMonthly === 39, '2-b: custom plan patched');
+    const del = await jfetch(`/api/admin/plans/${created.json.id}`, { method: 'DELETE', cookie: adminCookie });
+    ok(del.status === 200 && del.json.deleted === true, '2-b: unused custom plan deleted');
+    // reset password on a throwaway user
+    const throwaway2 = await jfetch('/api/team', { method: 'POST', cookie, body: { email: `reset-${Date.now()}@example.com`, password: 'Bismillah-tmp-2', role: 'viewer' } });
+    ok(throwaway2.status === 201, '2-b: throwaway user created for the reset test');
+    const rp = await jfetch(`/api/admin/users/${throwaway2.json.id}/reset-password`, { method: 'POST', cookie: adminCookie });
+    ok(rp.status === 200 && rp.json.reset === true, '2-b: admin reset-password works (standard phrase, sessions revoked)');
+  }
+
+  section('2-b: downgrade guards');
+  {
+    const bl = await jfetch('/api/billing', { cookie });
+    const starter = (bl.json.plans ?? []).find((p) => p.id === 'plan_starter');
+    const noSub = await jfetch('/api/billing/downgrade', { method: 'POST', cookie, body: { planId: starter.id } });
+    ok(noSub.status === 400 && ['NO_SUBSCRIPTION', 'NOT_A_DOWNGRADE'].includes(noSub.json?.error?.code), '2-b: downgrade honestly guarded (no cheaper target from the free tier)', noSub.json?.error?.code);
+    const notDown = await jfetch('/api/billing/downgrade', { method: 'POST', cookie, body: { planId: 'plan_does_not_exist' } });
+    ok(notDown.status === 404, '2-b: downgrade to an unknown plan 404s');
+  }
+
+
   section('status page patch + delete, channel delete, monitor delete');
   {
     const sps = await jfetch('/api/status-pages', { cookie });

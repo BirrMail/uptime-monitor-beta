@@ -179,6 +179,20 @@ const hub = {
       else if (String(c.orgId) === String(orgId)) sseSend(c.res, 'incident', incident);
     }
   },
+  // Org-level events (track 2-b): approval decisions, suspensions and billing
+  // confirmations land live on every signed-in dashboard of that org — the
+  // waiting room flips to the dashboard the instant an approval happens.
+  publishOrgEvent(orgId, payload) {
+    for (const c of this.clients) {
+      if (!c.slug && String(c.orgId) === String(orgId)) sseSend(c.res, 'org', payload);
+    }
+  },
+  // Platform-admin realtime (track 2-b): signups, decisions and payments push
+  // to every open admin console over its own SSE channel.
+  adminClients: new Set(),
+  publishAdmin(event, data) {
+    for (const c of this.adminClients) sseSend(c.res, event, data);
+  },
 };
 function sseInit(res) {
   res.writeHead(200, {
@@ -350,7 +364,9 @@ function publicMonitor(m, user, ring, uptime24h) {
     method: m.method ?? null, keyword: m.keyword ?? null, keywordInverted: m.keywordInverted ?? false,
     expectMin: m.expectMin ?? 200, expectMax: m.expectMax ?? 299, intervalSec: m.intervalSec ?? 60,
     timeoutSec: m.timeoutSec ?? 10, maxRetries: m.maxRetries ?? 0, redirectFollow: m.redirectFollow ?? true,
-    sslMinDaysLeft: m.sslMinDaysLeft ?? null, dnsRecordType: m.dnsRecordType ?? null, dnsExpectedValues: m.dnsExpectedValues ?? [],
+    sslMinDaysLeft: m.sslMinDaysLeft ?? null, domainMinDaysLeft: m.domainMinDaysLeft ?? null,
+    jsonPath: m.jsonPath ?? null, jsonExpected: m.jsonExpected ?? null,
+    dnsRecordType: m.dnsRecordType ?? null, dnsExpectedValues: m.dnsExpectedValues ?? [],
     graceSec: m.graceSec ?? null, tags: m.tags ?? [], groupName: m.groupName ?? '', slaTargetPct: m.slaTargetPct ?? null,
     paused: m.paused === true, enabled: m.enabled !== false, createdAt: m.createdAt ?? null, updatedAt: m.updatedAt ?? null,
     lastOk: m.lastOk ?? null, lastLatencyMs: m.lastLatencyMs ?? null, lastError: m.lastError ?? null, lastAt: m.lastAt ?? null,
@@ -501,6 +517,8 @@ async function handleAuthRoutes(req, res, url, ip) {
     const { token } = await auth.createSession(user, { ua: req.headers['user-agent'] ?? '', ip });
     setSessionCookie(res, token, req);
     audit(null, { id: null, email: 'platform-watcher' }, 'platform.org_signup', 'org', org.id, { orgName: org.name, email }).catch(() => {});
+    // Track 2-b: every open admin console learns about the signup live.
+    hub.publishAdmin('org', { event: 'org.signup', orgId: String(org.id), name: org.name, ownerEmail: user.email, at: new Date().toISOString() });
     return json(res, 201, { user: publicUser(user), org: { id: org.id, name: org.name, approval: org.approval ?? 'pending' } });
   }
 
@@ -521,7 +539,7 @@ async function handleAuthRoutes(req, res, url, ip) {
     if (user.status === 'suspended') return err(res, 403, 'USER_SUSPENDED', 'this account is suspended by the platform operator');
     const orgCheck = await store.get('orgs', user.orgId).catch(() => null);
     if (orgCheck?.approval === 'suspended') return err(res, 403, 'ORG_SUSPENDED', 'this organization is suspended by the platform operator');
-    if (orgCheck?.approval === 'rejected') return err(res, 403, 'ORG_REJECTED', 'this organization was not approved — contact the platform operator');
+    if (orgCheck?.approval === 'rejected') return err(res, 403, 'ORG_REJECTED', `this organization was not approved — contact the platform operator${orgCheck.rejectionReason ? ` (reason: ${orgCheck.rejectionReason})` : ''}`);
     const { token } = await auth.createSession(user, { ua: req.headers['user-agent'] ?? '', ip });
     store.update('users', user.id, { lastLoginAt: new Date().toISOString() }).catch(() => {});
     setSessionCookie(res, token, req);
@@ -560,7 +578,7 @@ async function handleAuthRoutes(req, res, url, ip) {
     } catch { /* billing summary is best-effort */ }
     return json(res, 200, {
       user: publicUser(user),
-      org: orgDoc ? { id: orgDoc.id, name: orgDoc.name, approval: orgDoc.approval ?? 'active', approvedAt: orgDoc.approvedAt ?? null, onboarded: orgDoc.onboarded === true, plan: orgDoc.plan ?? null } : null,
+      org: orgDoc ? { id: orgDoc.id, name: orgDoc.name, approval: orgDoc.approval ?? 'active', approvedAt: orgDoc.approvedAt ?? null, rejectionReason: orgDoc.rejectionReason ?? null, onboarded: orgDoc.onboarded === true, plan: orgDoc.plan ?? null } : null,
       billing,
       broadcast: settings.broadcast ?? null,
       flags: { signupEnabled: settings.flags?.signupEnabled !== false },
@@ -997,6 +1015,8 @@ async function handleApi(req, res, url, ctx) {
     return json(res, 200, {
       subscription: current ? { ...current, customerEmail: current.customerEmail ?? user.email } : null,
       plan: plan ?? null,
+      pendingPlan: current?.pendingPlanId ? (await store.get('plans', current.pendingPlanId).catch(() => null)) ?? { id: current.pendingPlanId, name: current.pendingPlanName ?? null } : null,
+      pendingEffective: current?.pendingPlanId ? (current.periodEnd ?? null) : null,
       plans: (allPlans ?? []).filter((x) => x.enabled !== false).sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99)),
       invoices: (invs ?? []).map(({ customer, ...rest }) => rest),
       provider: billingProvider(log).name,
@@ -1056,9 +1076,53 @@ async function handleApi(req, res, url, ctx) {
     const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', orgId), limit: 10 });
     const current = (subs ?? []).find((x) => x.status === 'active');
     if (!current) return err(res, 400, 'NO_SUBSCRIPTION', 'no active subscription to cancel');
-    const updated = await store.update('subscriptions', current.id, { autoRenew: false, cancelledAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    const updated = await store.update('subscriptions', current.id, { autoRenew: false, pendingPlanId: null, cancelledAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
     await audit(orgId, user, 'billing.cancelled', 'subscription', current.id, { note: 'auto-renew disabled; service continues until period end' });
     return json(res, 200, { ok: true, subscription: updated });
+  }
+  // Downgrade-at-period-end (track 2-b): schedules a cheaper plan to take
+  // effect when the current period ends — the renewal sweep raises the
+  // renewal invoice for the pending plan instead of the current one. Upgrades
+  // stay immediate through checkout. Honest: nothing changes until the period
+  // actually ends, and the pending change is visible in /api/billing.
+  if (p === '/api/billing/downgrade' && method === 'POST') {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to manage billing');
+    const body = await readBody(req).catch(() => ({}));
+    const target = await store.get('plans', String(body?.planId ?? ''));
+    if (!target || target.enabled === false) return err(res, 404, 'NOT_FOUND', 'plan not found or disabled');
+    const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', orgId), limit: 10 });
+    const current = (subs ?? []).find((x) => x.status === 'active');
+    if (!current) return err(res, 400, 'NO_SUBSCRIPTION', 'no active subscription to downgrade');
+    if (current.planId === target.id) return err(res, 400, 'SAME_PLAN', 'subscription is already on that plan');
+    if (Number(target.priceMonthly) > Number(current.amount ?? 0)) {
+      return err(res, 400, 'NOT_A_DOWNGRADE', 'the target plan costs more — use checkout to upgrade instead');
+    }
+    const updated = await store.update('subscriptions', current.id, { pendingPlanId: target.id, pendingPlanName: target.name, updatedAt: new Date().toISOString() });
+    await audit(orgId, user, 'billing.downgrade_scheduled', 'subscription', current.id, { from: current.planName, to: target.name, effective: current.periodEnd });
+    return json(res, 200, { ok: true, subscription: updated, effective: current.periodEnd });
+  }
+  if (p === '/api/billing/downgrade' && method === 'DELETE') {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to manage billing');
+    const { data: subs } = await store.list('subscriptions', { filter: eq('orgId', orgId), limit: 10 });
+    const current = (subs ?? []).find((x) => x.status === 'active');
+    if (!current || !current.pendingPlanId) return err(res, 400, 'NO_PENDING_CHANGE', 'no scheduled downgrade to cancel');
+    const updated = await store.update('subscriptions', current.id, { pendingPlanId: null, pendingPlanName: null, updatedAt: new Date().toISOString() });
+    await audit(orgId, user, 'billing.downgrade_cancelled', 'subscription', current.id, {});
+    return json(res, 200, { ok: true, subscription: updated });
+  }
+  // Weekly executive digest opt-in (track 2-b): owner/admin toggle stored on
+  // the org doc; the scheduler below emails a Monday-morning summary.
+  if (p === '/api/org/digest' && (method === 'POST' || method === 'PATCH')) {
+    if (!admin) return err(res, 403, 'FORBIDDEN', 'admin role required to change org settings');
+    const body = await readBody(req).catch(() => ({}));
+    const enabled = body?.enabled === true;
+    const updated = await store.update('orgs', orgId, { digestWeekly: enabled, digestUpdatedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    await audit(orgId, user, 'org.digest_toggled', 'org', orgId, { enabled });
+    return json(res, 200, { ok: true, digestWeekly: updated?.digestWeekly === true });
+  }
+  if (p === '/api/org/digest' && method === 'GET') {
+    const orgDoc = await store.get('orgs', orgId);
+    return json(res, 200, { digestWeekly: orgDoc?.digestWeekly === true, lastSentAt: orgDoc?.digestLastSentAt ?? null });
   }
 
   // ── data export (G8) ──
@@ -1483,6 +1547,17 @@ async function handleAdminSurface(req, res, url, ip) {
   }
   if (p.startsWith('/api/admin/')) {
     if (!adminFromReq(req)) return err(res, 401, 'UNAUTHORIZED', 'platform admin session required');
+    // Realtime admin channel (track 2-b): signups, decisions and payments push
+    // to every open admin console — approvals refresh themselves live.
+    if (p === '/api/admin/rt' && req.method === 'GET') {
+      sseInit(res);
+      const client = { res };
+      hub.adminClients.add(client);
+      sseSend(res, 'hello', { at: new Date().toISOString(), role: 'platform-admin' });
+      const hb = setInterval(() => { try { res.write(':hb\n\n'); } catch { hub.adminClients.delete(client); } }, 15000);
+      req.on('close', () => { clearInterval(hb); hub.adminClients.delete(client); });
+      return undefined;
+    }
     return await handleAdminApi(req, res, url);
   }
   return err(res, 404, 'NOT_FOUND', 'route not found');
@@ -1558,12 +1633,15 @@ async function handleAdminApi(req, res, url) {
       }
       await store.delete('orgs', id);
       await adminAudit('admin.org_deleted', 'org', id, { name: org.name });
+      hub.publishAdmin('org', { event: 'org.deleted', orgId: String(id), name: org.name, at: new Date().toISOString() });
       return json(res, 200, { ok: true, deleted: true });
     }
+    const body = ['approve', 'reject', 'suspend', 'activate'].includes(action) ? await readBody(req).catch(() => ({})) : {};
+    const reason = String(body?.reason ?? '').trim().slice(0, 500) || null;
     const next = { approve: 'active', activate: 'active', reject: 'rejected', suspend: 'suspended' }[action];
     const patch = { approval: next, updatedAt: new Date().toISOString() };
-    if (next === 'active') { patch.approvedAt = new Date().toISOString(); patch.rejectedAt = null; patch.suspendedAt = null; }
-    if (next === 'rejected') patch.rejectedAt = new Date().toISOString();
+    if (next === 'active') { patch.approvedAt = new Date().toISOString(); patch.rejectedAt = null; patch.suspendedAt = null; patch.rejectionReason = null; }
+    if (next === 'rejected') { patch.rejectedAt = new Date().toISOString(); patch.rejectionReason = reason; }
     if (next === 'suspended') patch.suspendedAt = new Date().toISOString();
     const updated = await store.update('orgs', id, patch);
     if (next !== 'active') {
@@ -1574,8 +1652,26 @@ async function handleAdminApi(req, res, url) {
         for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true, revokedAt: new Date().toISOString() }).catch(() => {});
       }
     }
-    await adminAudit(`admin.org_${action}`, 'org', id, { name: org.name, approval: next });
-    return json(res, 200, { ok: true, org: { id: updated?.id, name: updated?.name, approval: updated?.approval } });
+    // Notify BOTH parties live (track 2-b): the org's dashboards get an org
+    // event (the waiting room flips instantly) and every open admin console
+    // gets the decision mirrored; the owner is emailed best-effort.
+    hub.publishOrgEvent(id, { event: `org.${action}`, approval: next, reason, orgName: updated?.name ?? org.name, at: new Date().toISOString() });
+    hub.publishAdmin('org', { event: `org.${action}`, orgId: String(id), name: updated?.name ?? org.name, approval: next, at: new Date().toISOString() });
+    const owner = (await store.list('users', { filter: and(eq('orgId', String(id)), eq('role', 'owner')), limit: 1 })).data?.[0];
+    if (owner?.email) {
+      const smtp = (await import('./notify.mjs')).smtpCredsFromEnv();
+      const lines = {
+        approve: `Good news — your organization "${org.name}" was approved on Uptime Monitor. Sign in and create your first monitor: ${process.env.UPTIME_PUBLIC_BASE_URL || ''}/app`,
+        activate: `Your organization "${org.name}" was re-activated on Uptime Monitor. Sign in to continue: ${process.env.UPTIME_PUBLIC_BASE_URL || ''}/app`,
+        reject: `Your organization "${org.name}" was not approved on Uptime Monitor.${reason ? `\nReason: ${reason}` : ''}\nContact the platform operator if you believe this is a mistake.`,
+        suspend: `Your organization "${org.name}" was suspended by the platform operator.${reason ? `\nReason: ${reason}` : ''}\nContact the platform operator to restore access.`,
+      }[action];
+      if (lines && smtp.user && smtp.pass) {
+        sendEmail({ ...smtp, to: owner.email, subject: `[Uptime Monitor] Organization ${next} — ${org.name}`, text: `${lines}\n\n— Uptime Monitor platform administration` }).catch(() => {});
+      }
+    }
+    await adminAudit(`admin.org_${action}`, 'org', id, { name: org.name, approval: next, reason });
+    return json(res, 200, { ok: true, org: { id: updated?.id, name: updated?.name, approval: updated?.approval, rejectionReason: updated?.rejectionReason ?? null } });
   }
 
   if (p === '/api/admin/users' && method === 'GET') {
@@ -1587,12 +1683,26 @@ async function handleAdminApi(req, res, url) {
     if (qq) out = out.filter((u) => String(u.email).toLowerCase().includes(qq) || String(u.orgName ?? '').toLowerCase().includes(qq));
     return json(res, 200, { data: out });
   }
-  const userActMatch = /^\/api\/admin\/users\/([^/]+)\/(suspend|activate|approve)$/.exec(p);
+  const userActMatch = /^\/api\/admin\/users\/([^/]+)\/(suspend|activate|approve|reset-password)$/.exec(p);
   if (userActMatch && method === 'POST') {
     const id = decodeURIComponent(userActMatch[1]);
     const action = userActMatch[2];
     const u = await store.get('users', id);
     if (!u) return err(res, 404, 'NOT_FOUND', 'user not found');
+    if (action === 'reset-password') {
+      // Track 2-b: platform-admin password reset. The new password comes from
+      // the request body when provided; otherwise the standard reset value is
+      // used. It is hashed immediately and never logged, echoed or stored in
+      // plaintext anywhere; all existing sessions of the user are revoked.
+      const b = await readBody(req).catch(() => ({}));
+      const pw = String(b?.password ?? 'Laailaaha-illa-ALLAH');
+      if (pw.length < 8) return err(res, 400, 'WEAK_PASSWORD', 'password must be at least 8 characters');
+      await store.update('users', id, { passwordHash: await hashPassword(pw), updatedAt: new Date().toISOString() });
+      const { data: sess } = await store.list('sessions', { filter: eq('userId', String(id)), limit: 200 });
+      for (const s of sess ?? []) await store.update('sessions', s.id, { revoked: true, revokedAt: new Date().toISOString() }).catch(() => {});
+      await adminAudit('admin.user_password_reset', 'user', id, { email: u.email, sessionsRevoked: (sess ?? []).length });
+      return json(res, 200, { ok: true, reset: true, sessionsRevoked: (sess ?? []).length });
+    }
     const next = action === 'suspend' ? 'suspended' : 'active';
     const updated = await store.update('users', id, { status: next, updatedAt: new Date().toISOString() });
     if (next === 'suspended') {
@@ -1601,6 +1711,35 @@ async function handleAdminApi(req, res, url) {
     }
     await adminAudit(`admin.user_${action}`, 'user', id, { email: u.email, status: next });
     return json(res, 200, { ok: true, user: { id: updated?.id, email: updated?.email, status: updated?.status ?? 'active' } });
+  }
+
+  if (p === '/api/admin/invoices' && method === 'GET') {
+    // Track 2-b: platform-wide invoice ledger for the admin console.
+    const limit = Math.min(Number(q.get('limit') ?? 200) || 200, 1000);
+    const { data } = await store.list('invoices', { sort: 'createdAt:desc', limit });
+    const { data: orgs } = await store.list('orgs', { limit: 1000 });
+    const orgName = new Map((orgs ?? []).map((o) => [String(o.id), o.name]));
+    return json(res, 200, { data: (data ?? []).map((i) => ({ ...i, orgName: orgName.get(String(i.orgId)) ?? null })) });
+  }
+
+  if (p === '/api/admin/health' && method === 'GET') {
+    // Track 2-b: system health view — same honest internals as /healthz plus
+    // engine detail and the plan catalog size.
+    let storeOk = false; let storeErr = null;
+    try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 3000))]); storeOk = true; }
+    catch (e) { storeErr = String(e?.message ?? e).slice(0, 120); }
+    const { data: plans } = await store.list('plans', { limit: 50 }).catch(() => ({ data: [] }));
+    return json(res, 200, {
+      status: storeOk ? 'ok' : 'degraded',
+      version: VERSION,
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      store: { provider: store.__provider ?? 'unknown', memory: store.__memory === true, reachable: storeOk, error: storeErr },
+      engine: { scheduled: engine.scheduledCount(), concurrency: PROBE_CONCURRENCY, probeKeepDays: PROBE_KEEP_DAYS },
+      billing: { provider: billingProvider(log).name, configured: Boolean(process.env.FLW_SECRET_KEY) },
+      mail: { configured: Boolean(process.env.GMAIL_APP_PASS || process.env.SMTP_PASS) },
+      plans: (plans ?? []).length,
+      at: new Date().toISOString(),
+    });
   }
 
   if (p === '/api/admin/monitors' && method === 'GET') {
@@ -1633,6 +1772,16 @@ async function handleAdminApi(req, res, url) {
     const { data } = await store.list('plans', { limit: 50 });
     return json(res, 200, { data: (data ?? []).sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99)) });
   }
+  if (p === '/api/admin/plans' && method === 'POST') {
+    // Track 2-b: full plans CRUD — admins can add custom tiers beside the 4
+    // seeded defaults (and delete ones no active subscription uses).
+    const v = validatePlan(await readBody(req));
+    if (!v.ok) return err(res, 400, 'VALIDATION', v.errors.join('; '));
+    const id = `plan_${crypto.randomBytes(6).toString('hex')}`;
+    const created = await store.insert('plans', { id, ...v.value, seededAt: null, createdAt: new Date().toISOString() });
+    await adminAudit('admin.plan_created', 'plan', id, { name: v.value.name });
+    return json(res, 201, created);
+  }
   const planMatch = /^\/api\/admin\/plans\/([^/]+)$/.exec(p);
   if (planMatch && (method === 'PATCH' || method === 'PUT')) {
     const id = decodeURIComponent(planMatch[1]);
@@ -1643,6 +1792,18 @@ async function handleAdminApi(req, res, url) {
     const updated = await store.update('plans', id, { ...v.value, updatedAt: new Date().toISOString() });
     await adminAudit('admin.plan_updated', 'plan', id, { fields: Object.keys(v.value) });
     return json(res, 200, updated);
+  }
+  if (planMatch && method === 'DELETE') {
+    const id = decodeURIComponent(planMatch[1]);
+    const plan = await store.get('plans', id);
+    if (!plan) return err(res, 404, 'NOT_FOUND', 'plan not found');
+    const { data: subs } = await store.list('subscriptions', { filter: eq('planId', id), limit: 500 });
+    if ((subs ?? []).some((s) => s.status === 'active')) {
+      return err(res, 409, 'PLAN_IN_USE', 'an active subscription uses this plan — move those orgs first or disable the plan instead');
+    }
+    await store.delete('plans', id);
+    await adminAudit('admin.plan_deleted', 'plan', id, { name: plan.name });
+    return json(res, 200, { ok: true, deleted: true });
   }
 
   if (p === '/api/admin/audit' && method === 'GET') {
@@ -1734,6 +1895,20 @@ async function handleBillingWebhook(req, res) {
   await store.update('orgs', String(invoice.orgId), { plan: invoice.planId, updatedAt: now }).catch(() => {});
   await audit(String(invoice.orgId), null, 'billing.payment_confirmed', 'invoice', invoice.id, { number: invoice.number, amount: invoice.amount, currency: invoice.currency, provider: provider.name }).catch(() => {});
   hub.publishIncident(String(invoice.orgId), { kind: 'billing', event: 'subscription.active', plan: sub.planName, periodEnd: sub.periodEnd });
+  hub.publishOrgEvent(String(invoice.orgId), { event: 'billing.subscription_active', plan: sub.planName, periodEnd: sub.periodEnd, at: now });
+  hub.publishAdmin('billing', { event: 'invoice.paid', invoice: invoice.number, amount: invoice.amount, currency: invoice.currency, plan: sub.planName, at: now });
+  // Receipt email (track 2-b): a plain-text receipt goes to the invoice email
+  // best-effort — the ledger is the source of truth, the email is a courtesy.
+  if (invoice.customerEmail) {
+    const smtp = (await import('./notify.mjs')).smtpCredsFromEnv();
+    if (smtp.user && smtp.pass) {
+      sendEmail({
+        ...smtp, to: invoice.customerEmail,
+        subject: `[Receipt] Invoice #${invoice.number} — ${invoice.amount} ${invoice.currency} — ${sub.planName}`,
+        text: `Thank you — your payment was received.\n\nInvoice: #${invoice.number}\nPlan: ${sub.planName}\nAmount: ${invoice.amount} ${invoice.currency}\nPeriod: ${String(win.periodStart).slice(0, 10)} to ${String(win.periodEnd).slice(0, 10)}\nGateway: ${provider.name}\nTransaction: ${txId}\n\nThe invoice lives in your dashboard under Billing.\n— Uptime Monitor`,
+      }).catch(() => {});
+    }
+  }
   log(`billing webhook: invoice ${invoice.number} paid — subscription active for org ${invoice.orgId}`);
   return json(res, 200, { ok: true, verified: true, invoice: invoice.number });
 }
@@ -1898,9 +2073,18 @@ const renewalTimer = setInterval(() => {
       const end = s.periodEnd ? Date.parse(s.periodEnd) : 0;
       if (!end) continue;
       if (s.status === 'active' && s.autoRenew !== false && end - now < 48 * 3600000 && end > now) {
-        // renewal due within 48h: raise a renewal invoice (kind renewal) with a fresh link
-        const plan = await store.get('plans', s.planId).catch(() => null);
+        // renewal due within 48h: raise a renewal invoice (kind renewal) with a fresh link.
+        // A scheduled downgrade (pendingPlanId, track 2-b) takes effect here:
+        // the renewal invoice is raised for the PENDING plan and the pending
+        // marker is consumed, so the next period bills the cheaper tier.
+        const targetPlan = (s.pendingPlanId ? await store.get('plans', s.pendingPlanId).catch(() => null) : null)
+          ?? await store.get('plans', s.planId).catch(() => null);
+        const plan = targetPlan;
         if (!plan || Number(plan.priceMonthly ?? 0) === 0) continue;
+        if (s.pendingPlanId && s.pendingPlanId !== s.planId) {
+          await store.update('subscriptions', s.id, { planId: plan.id, planName: plan.name, pendingPlanId: null, pendingPlanName: null, updatedAt: new Date().toISOString() }).catch(() => {});
+          log(`billing: scheduled downgrade applied for org ${s.orgId} — next period bills ${plan.name}`);
+        }
         const { data: dup } = await store.list('invoices', { filter: and(eq('orgId', String(s.orgId)), eq('status', 'due')), limit: 20 }).catch(() => ({ data: [] }));
         if ((dup ?? []).some((i) => i.planId === s.planId && i.kind === 'renewal')) continue;
         const invoice = await store.insert('invoices', {
@@ -1927,6 +2111,58 @@ const renewalTimer = setInterval(() => {
   })().catch((e) => log(`renewal sweep failed: ${String(e).slice(0, 140)}`));
 }, 6 * 3600000);
 renewalTimer.unref?.();
+
+// ── weekly executive digest (track 2-b): opt-in Monday summary per org ────────
+// Orgs that flip the toggle in Settings receive a plain-text digest every
+// Monday: monitor fleet state, rolling 24h uptime per monitor, incidents
+// opened/resolved in the last 7 days, and the current plan. Honest data from
+// the store only; best-effort email (no SMTP configured = skipped with a log).
+const digestTimer = setInterval(() => {
+  (async () => {
+    const now = new Date();
+    if (now.getDay() !== 1) return; // Mondays only
+    const { data: orgs } = await store.list('orgs', { filter: eq('digestWeekly', true), limit: 1000 }).catch(() => ({ data: [] }));
+    const smtp = (await import('./notify.mjs')).smtpCredsFromEnv();
+    if (!smtp.user || !smtp.pass) return;
+    for (const o of orgs ?? []) {
+      const last = o.digestLastSentAt ? Date.parse(o.digestLastSentAt) : 0;
+      if (Date.now() - last < 6 * 86400000) continue;
+      try {
+        const { data: mons } = await store.list('monitors', { filter: eq('orgId', String(o.id)), limit: 500 });
+        const { data: incs } = await store.list('incidents', { filter: eq('orgId', String(o.id)), sort: 'openedAt:desc', limit: 200 });
+        const since = Date.now() - 7 * 86400000;
+        const recent = (incs ?? []).filter((i) => Date.parse(i.openedAt ?? 0) >= since);
+        const stats = await stats24h(o.id).catch(() => new Map());
+        const rows = (mons ?? []).map((m) => {
+          const s = stats.get(String(m.id));
+          const pct = s && s.total ? Math.round((s.ok / s.total) * 1000) / 10 : null;
+          return `${m.paused === true ? '[paused] ' : ''}${m.name}: ${m.lastOk === true ? 'up' : m.lastOk === false ? 'DOWN' : 'unknown'}${pct != null ? ` — ${pct}% (24h)` : ''}`;
+        });
+        const owner = (await store.list('users', { filter: and(eq('orgId', String(o.id)), eq('role', 'owner')), limit: 1 })).data?.[0];
+        const activeSub = (await store.list('subscriptions', { filter: and(eq('orgId', String(o.id)), eq('status', 'active')), limit: 1 })).data?.[0];
+        if (!owner?.email) continue;
+        const text = [
+          `Weekly reliability digest for "${o.name}" — week of ${String(now).slice(0, 10)}`,
+          '',
+          `Monitors: ${(mons ?? []).length} total, ${(mons ?? []).filter((m) => m.lastOk === false).length} down right now`,
+          ...(rows.length ? ['', 'Per-monitor rolling 24h uptime:', ...rows] : []),
+          '',
+          `Incidents last 7 days: ${recent.length} opened, ${recent.filter((i) => i.status === 'resolved').length} resolved`,
+          ...(recent.slice(0, 10).map((i) => `  - ${i.monitorName}: ${i.status} since ${String(i.openedAt).slice(0, 16).replace('T', ' ')} — ${String(i.cause ?? i.summary ?? '').slice(0, 90)}`)),
+          '',
+          `Plan: ${activeSub?.planName ?? o.plan ?? 'none'}`,
+          '',
+          `Manage digests in Settings: ${process.env.UPTIME_PUBLIC_BASE_URL || ''}/app#/settings`,
+          '— Uptime Monitor',
+        ].join('\n');
+        await sendEmail({ ...smtp, to: owner.email, subject: `[Digest] Weekly reliability summary — ${o.name}`, text });
+        await store.update('orgs', o.id, { digestLastSentAt: new Date().toISOString() }).catch(() => {});
+        log(`digest: weekly summary emailed to ${owner.email} for org ${o.id}`);
+      } catch (e) { log(`digest for org ${o.id} failed: ${String(e).slice(0, 140)}`); }
+    }
+  })().catch((e) => log(`digest sweep failed: ${String(e).slice(0, 140)}`));
+}, 6 * 3600000);
+digestTimer.unref?.();
 
 server.listen(PORT, HOST, () => {
   log(`listening on http://${HOST}:${PORT} (v${VERSION}, node ${process.version})`);

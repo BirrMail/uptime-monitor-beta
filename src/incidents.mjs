@@ -78,7 +78,14 @@ export function createIncidentEngine({ store, alerts, log = () => {}, onIncident
     }
     // failure path
     s.consecFail++;
-    if (s.openId) return; // dedup: incident already open, no repeat alerting
+    if (s.openId) {
+      // dedup: incident already open, no repeat alerting by default — but the
+      // per-channel re-notify repeat policy (track 2-b) may re-send on its own
+      // schedule while the incident stays open.
+      const inc = await store.get('incidents', s.openId).catch(() => null);
+      if (inc && inc.status !== 'resolved') await alerts?.reNotifyIfDue?.(m, inc);
+      return;
+    }
     if (await isUnderMaintenance(m.orgId, key)) { log(`maintenance window: alerting suppressed for ${m.name}`); return; }
     const now = Date.now();
     if (s.lastResolvedAt && now - s.lastResolvedAt < FLAP_COOLDOWN_SEC * 1000) {

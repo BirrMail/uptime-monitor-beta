@@ -31,8 +31,8 @@
 
   const TABS = [
     ['overview', 'Overview'], ['approvals', 'Approvals'], ['orgs', 'Organizations'], ['users', 'Users'],
-    ['monitors', 'Monitors'], ['incidents', 'Incidents'], ['billing', 'Subscriptions'], ['plans', 'Plans'],
-    ['flags', 'Flags'], ['broadcast', 'Broadcast'], ['audit', 'Audit log'],
+    ['monitors', 'Monitors'], ['incidents', 'Incidents'], ['billing', 'Subscriptions'], ['invoices', 'Invoices'], ['plans', 'Plans'],
+    ['flags', 'Flags'], ['broadcast', 'Broadcast'], ['audit', 'Audit log'], ['health', 'System health'],
   ];
 
   let tab = 'overview';
@@ -113,10 +113,12 @@
       else if (tab === 'monitors') await paintMonitors(body);
       else if (tab === 'incidents') await paintIncidents(body);
       else if (tab === 'billing') await paintBilling(body);
+      else if (tab === 'invoices') await paintInvoices(body);
       else if (tab === 'plans') await paintPlans(body);
       else if (tab === 'flags') await paintFlags(body);
       else if (tab === 'broadcast') await paintBroadcast(body);
       else if (tab === 'audit') await paintAudit(body);
+      else if (tab === 'health') await paintHealth(body);
     } catch (e) {
       if (e.status === 401) return paintLogin(true);
       body.innerHTML = `<div class="banner error">${esc(e.message)}</div>`;
@@ -214,10 +216,16 @@
         <td>${u.status === 'suspended' ? '<span class="chip red">suspended</span>' : '<span class="chip green">active</span>'}</td>
         <td class="kv">${u.totp ? 'enabled' : '—'}</td>
         <td class="kv">${esc(fmtAgo(u.lastLoginAt))}</td>
-        <td>${u.status === 'active' ? `<button class="btn ghost sm" data-id="${esc(u.id)}">Suspend</button>` : `<button class="btn sm" data-id="${esc(u.id)}">Activate</button>`}</td>
+        <td><div class="row-actions">
+          ${u.status === 'active' ? `<button class="btn ghost sm" data-act="suspend" data-id="${esc(u.id)}">Suspend</button>` : `<button class="btn sm" data-act="activate" data-id="${esc(u.id)}">Activate</button>`}
+          <button class="btn ghost sm" data-act="reset-password" data-id="${esc(u.id)}" title="Reset to the standard access phrase and revoke sessions">Reset password</button>
+        </div></td>
       </tr>`).join('')}</tbody></table></div>`;
-    body.querySelectorAll('[data-id]').forEach((btn) => btn.addEventListener('click', async () => {
-      try { await api(`/api/admin/users/${encodeURIComponent(btn.dataset.id)}/${btn.textContent.trim().toLowerCase()}`, { method: 'POST' }); paintTab(); }
+    body.querySelectorAll('[data-act]').forEach((btn) => btn.addEventListener('click', async () => {
+      const act = btn.dataset.act;
+      const id = btn.dataset.id;
+      if (act === 'reset-password' && !confirm(`Reset this user's password to the standard platform access phrase and revoke all their sessions?`)) return;
+      try { await api(`/api/admin/users/${encodeURIComponent(id)}/${act}`, { method: 'POST' }); paintTab(); }
       catch (e) { alert(e.message); }
     }));
   }
@@ -255,7 +263,7 @@
       <thead><tr><th>org</th><th>plan</th><th>state</th><th>amount</th><th>period end</th><th>renew</th></tr></thead>
       <tbody>${(r.data ?? []).map((s) => `<tr>
         <td><b>${esc(s.orgName ?? s.orgId)}</b></td>
-        <td>${esc(s.planName ?? s.planId)}</td>
+        <td>${esc(s.planName ?? s.planId)}${s.pendingPlanName ? ` <span class="chip amber">→ ${esc(s.pendingPlanName)} at period end</span>` : ''}</td>
         <td><span class="chip ${s.status === 'active' ? 'green' : s.status === 'past_due' ? 'amber' : ''}">${esc(s.status)}</span></td>
         <td class="kv">${s.amount ?? 0} ${esc(s.currency ?? 'USD')}</td>
         <td class="kv">${esc(String(s.periodEnd ?? '—').slice(0, 10))}</td>
@@ -263,9 +271,47 @@
       </tr>`).join('') || '<tr><td colspan="6" class="kv">No subscriptions yet.</td></tr>'}</tbody></table></div>`;
   }
 
+  async function paintInvoices(body) {
+    // Track 2-b: platform-wide invoice ledger.
+    const r = await api('/api/admin/invoices?limit=300');
+    const rows = r.data ?? [];
+    body.innerHTML = rows.length ? `<div class="table-wrap scroll"><table>
+      <thead><tr><th>number</th><th>org</th><th>plan</th><th>amount</th><th>status</th><th>kind</th><th>created</th><th>paid</th></tr></thead>
+      <tbody>${rows.map((i) => `<tr>
+        <td class="mono">#${esc(i.number)}</td>
+        <td>${esc(i.orgName ?? i.orgId ?? '—')}</td>
+        <td>${esc(i.planName ?? '')}</td>
+        <td class="kv">${esc(i.amount ?? 0)} ${esc(i.currency ?? 'USD')}</td>
+        <td><span class="chip ${i.status === 'paid' ? 'green' : i.status === 'due' ? 'amber' : 'red'}">${esc(i.status)}</span></td>
+        <td><span class="chip">${esc(i.kind ?? 'subscription')}</span></td>
+        <td class="kv">${esc(fmtAgo(i.createdAt))}</td>
+        <td class="kv">${i.paidAt ? esc(fmtAgo(i.paidAt)) : '—'}</td>
+      </tr>`).join('')}</tbody></table></div>` : '<div class="empty"><b>No invoices yet</b><p class="kv">Paid and renewal invoices appear here as they are raised.</p></div>';
+  }
+
+  async function paintHealth(body) {
+    // Track 2-b: honest system health for the operator.
+    const h = await api('/api/admin/health');
+    body.innerHTML = `
+      <div class="stat-grid">
+        ${stat(h.status, 'platform status', h.status === 'ok' ? 'good' : 'bad')}
+        ${stat(`v${esc(h.version)}`, 'engine version')}
+        ${stat(`${Math.round((h.uptimeSec ?? 0) / 3600)}h`, 'process uptime')}
+        ${stat(`${h.engine?.scheduled ?? 0}`, 'probes scheduled', 'good')}
+        ${stat(`${h.plans ?? 0}`, 'plans in catalog')}
+      </div>
+      <div class="card"><h3>Storage plane</h3><p class="kv">provider <b>${esc(h.store?.provider ?? '?')}</b>${h.store?.memory ? ' (in-memory, ephemeral)' : ''} · reachable <b>${h.store?.reachable ? 'yes' : 'no'}</b>${h.store?.error ? ` · error: ${esc(h.store.error)}` : ''}</p></div>
+      <div class="card"><h3>Integrations</h3><p class="kv">billing gateway <b>${esc(h.billing?.provider ?? '?')}</b> ${h.billing?.configured ? '(configured)' : '(not configured — free tier only)'} · mail <b>${h.mail?.configured ? 'configured' : 'not configured'}</b> · probe retention ${esc(h.engine?.probeKeepDays ?? '?')} days · concurrency ${esc(h.engine?.concurrency ?? '?')}</p></div>
+      <div class="card"><h3>Environment contract</h3><p class="kv">Credentials live in the deployment environment only. Expected names: <code class="inline">ADMIN_EMAIL</code>, <code class="inline">ADMIN_PASSWORD</code>, <code class="inline">SESSION_SECRET</code>, <code class="inline">SUPABASE_URL</code>, <code class="inline">SUPABASE_DB</code>, <code class="inline">UPTIME_BAAS_PROVIDER</code>, <code class="inline">UPTIME_COSLAYER_*</code>, <code class="inline">GMAIL_APP_PASS</code>, <code class="inline">FLW_PUBLIC_KEY</code>, <code class="inline">FLW_SECRET_KEY</code>, <code class="inline">FLW_SECRET_HASH</code>, <code class="inline">UPTIME_PUBLIC_BASE_URL</code>. Values are never stored in the database or printed here.</p></div>`;
+  }
+
   async function paintPlans(body) {
     const r = await api('/api/admin/plans');
-    body.innerHTML = `<div class="grid">${(r.data ?? []).map((p) => `
+    body.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      <p class="kv">Four tiers are seeded by default; prices, limits, feature lists and visibility are all editable. Custom tiers can be added and deleted (while unused).</p>
+      <button class="btn sm" id="plan-new">Add plan</button>
+    </div>
+    <div class="grid">${(r.data ?? []).map((p) => `
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center"><h3>${esc(p.name)}</h3><span class="chip ${p.enabled === false ? 'red' : 'green'}">${p.enabled === false ? 'hidden' : 'visible'}</span></div>
         <p class="kv mono" style="margin:0">${esc(p.id)}</p>
@@ -279,8 +325,26 @@
         </div>
         <label>Features (pipe-separated)</label><textarea data-f="features" data-id="${esc(p.id)}">${esc((p.features ?? []).join(' | '))}</textarea>
         <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-f="enabled" data-id="${esc(p.id)}" ${p.enabled !== false ? 'checked' : ''} style="width:auto"> Visible on pricing</label>
-        <div class="form-actions"><button class="btn sm" data-save="${esc(p.id)}">Save plan</button></div>
+        <div class="form-actions">
+          ${String(p.id).startsWith('plan_free') ? '' : `<button class="btn danger sm" data-del="${esc(p.id)}">Delete</button>`}
+          <button class="btn sm" data-save="${esc(p.id)}">Save plan</button>
+        </div>
       </div>`).join('')}</div>`;
+    body.querySelector('#plan-new').addEventListener('click', async () => {
+      const name = prompt('Plan name (e.g. Scale)');
+      if (!name) return;
+      const price = Number(prompt('Price monthly (USD)', '49') ?? '49');
+      const maxMonitors = Number(prompt('Max monitors', '150') ?? '150');
+      try {
+        await api('/api/admin/plans', { method: 'POST', body: { name, priceMonthly: price, maxMonitors, minIntervalSec: 30, currency: 'USD', features: ['Custom tier'], sortOrder: 5, enabled: true } });
+        paintTab();
+      } catch (e) { alert(e.message); }
+    });
+    body.querySelectorAll('[data-del]').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!confirm('Delete this plan? Only possible while no active subscription uses it.')) return;
+      try { await api(`/api/admin/plans/${encodeURIComponent(btn.dataset.del)}`, { method: 'DELETE' }); paintTab(); }
+      catch (e) { alert(e.message); }
+    }));
     body.querySelectorAll('[data-save]').forEach((btn) => btn.addEventListener('click', async () => {
       const id = btn.dataset.save;
       const get = (f) => body.querySelector(`[data-f="${f}"][data-id="${id}"]`);
@@ -361,9 +425,20 @@
     try {
       await api('/api/admin/overview');
       paintDashboard();
+      connectAdminStream();
     } catch (e) {
       paintLogin(true);
     }
+  }
+  // Track 2-b realtime: signups, decisions and payments refresh the console
+  // live. The approvals tab reloads on org events; billing refreshes on
+  // invoice events.
+  function connectAdminStream() {
+    try {
+      const es = new EventSource('/api/admin/rt');
+      es.addEventListener('org', () => { if (['approvals', 'orgs', 'overview'].includes(tab)) paintTab(); });
+      es.addEventListener('billing', () => { if (['invoices', 'billing', 'overview'].includes(tab)) paintTab(); });
+    } catch { /* SSE unavailable — tabs still refresh manually */ }
   }
   boot();
 })();

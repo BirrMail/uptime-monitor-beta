@@ -60,6 +60,10 @@ export function createProbeEngine({ store, log = () => {}, onProbe, concurrency 
           const found = text.includes(String(m.keyword));
           ok = m.keywordInverted ? !found : found;
           if (!ok) r.error = m.keywordInverted ? `keyword "${m.keyword}" found in body (inverted match)` : `keyword "${m.keyword}" not found in body`;
+          else if (m.jsonPath) ok = jsonPathAssert(text, m, r);
+        } else if (ok && m.jsonPath) {
+          const text = await res.text();
+          ok = jsonPathAssert(text, m, r);
         }
         r.ok = ok;
       } else if (m.type === 'tcp') {
@@ -93,6 +97,29 @@ export function createProbeEngine({ store, log = () => {}, onProbe, concurrency 
         const minDays = clamp(m.sslMinDaysLeft ?? 21, 1, 365);
         r.ok = r.meta.daysLeft >= minDays;
         if (!r.ok) r.error = `certificate expires in ${r.meta.daysLeft} days (minimum ${minDays})`;
+      } else if (m.type === 'domain') {
+        // Domain expiry radar (track 2-b): RDAP over HTTPS (rdap.org redirector
+        // routes to the authoritative registry RDAP server). No whois socket,
+        // no dependencies — an honest expiry check with a day threshold.
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), timeoutMs);
+        let j;
+        try {
+          const res = await fetch(`https://rdap.org/domain/${encodeURIComponent(String(m.host).toLowerCase())}`, {
+            headers: { accept: 'application/rdap+json, application/json' }, signal: ac.signal,
+          });
+          if (!res.ok) throw new Error(`RDAP answered ${res.status}`);
+          j = await res.json();
+        } finally { clearTimeout(t); }
+        r.latencyMs = Date.now() - started;
+        const expEvent = (j.events ?? []).find((e) => String(e.eventAction ?? '').toLowerCase() === 'expiration');
+        if (!expEvent?.eventDate) throw new Error('RDAP response carried no expiration event');
+        const daysLeft = Math.ceil((Date.parse(expEvent.eventDate) - Date.now()) / 86400000);
+        const registrar = (j.entities ?? []).find((e) => (e.roles ?? []).includes('registrar'))?.vcardArray?.[1]?.find((f) => f?.[0] === 'fn')?.[3] ?? 'unknown';
+        r.meta = { daysLeft, expiresAt: new Date(expEvent.eventDate).toISOString(), registrar: String(registrar).slice(0, 120) };
+        const minDays = clamp(m.domainMinDaysLeft ?? 30, 1, 365);
+        r.ok = daysLeft >= minDays;
+        if (!r.ok) r.error = `domain expires in ${daysLeft} days (minimum ${minDays})`;
       } else if (m.type === 'dns') {
         const type = String(m.dnsRecordType || 'A').toUpperCase();
         const resolver = new dns.Resolver();
@@ -130,6 +157,34 @@ export function createProbeEngine({ store, log = () => {}, onProbe, concurrency 
       r.latencyMs = Date.now() - started;
     }
     return r;
+  }
+
+  // JSON-path assertion (track 2-b): resolve a dot path (e.g. status.state or
+  // items.0.name) inside the response body JSON and compare against the
+  // expected substring. Honest failure when the body is not JSON or the path
+  // does not resolve.
+  function jsonPathAssert(text, m, r) {
+    let doc;
+    try { doc = JSON.parse(text.slice(0, 131072)); } catch {
+      const brace = text.indexOf('{'); const bracket = text.indexOf('[');
+      const at = brace === -1 ? bracket : bracket === -1 ? brace : Math.min(brace, bracket);
+      try { doc = JSON.parse(text.slice(at, at + 131072)); } catch { r.error = 'jsonPath assertion: response body is not JSON'; return false; }
+    }
+    let cur = doc;
+    for (const seg of String(m.jsonPath).split('.').filter(Boolean)) {
+      if (cur == null || !(seg in Object(cur))) { r.error = `jsonPath "${m.jsonPath}" did not resolve (missing "${seg}")`; return false; }
+      cur = cur[seg];
+    }
+    const got = cur == null ? '' : String(cur);
+    if (m.jsonExpected) {
+      if (!got.toLowerCase().includes(String(m.jsonExpected).toLowerCase())) {
+        r.error = `jsonPath "${m.jsonPath}" = "${got.slice(0, 80)}" does not contain "${m.jsonExpected}"`;
+        return false;
+      }
+      return true;
+    }
+    if (got === '' || got === 'undefined') { r.error = `jsonPath "${m.jsonPath}" resolved to an empty value`; return false; }
+    return true;
   }
 
   async function probeWithRetries(m) {

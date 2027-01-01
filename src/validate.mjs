@@ -4,7 +4,7 @@
 // bounded so nothing unbounded reaches the store or the probe engine.
 import crypto from 'node:crypto';
 
-const MONITOR_TYPES = ['http', 'keyword', 'tcp', 'ssl', 'dns', 'heartbeat'];
+const MONITOR_TYPES = ['http', 'keyword', 'tcp', 'ssl', 'dns', 'heartbeat', 'domain'];
 const HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'OPTIONS'];
 
 function str(v, max = 200) { return v === undefined || v === null ? undefined : String(v).slice(0, max); }
@@ -38,10 +38,10 @@ export function validateMonitor(input, { partial = false } = {}) {
     if ((!partial && (t === 'http' || t === 'keyword')) && !url) fail(errors, 'url is required for http/keyword monitors');
     if (url) out.url = url.slice(0, 2000);
   }
-  if (has('host') || (!partial && ['tcp', 'ssl', 'dns'].includes(t))) {
+  if (has('host') || (!partial && ['tcp', 'ssl', 'dns', 'domain'].includes(t))) {
     let host = String(input.host ?? '').trim();
     if (host) host = host.replace(/^[a-z]+:\/\//i, '').split('/')[0].split(':')[0];
-    if ((!partial && ['tcp', 'ssl', 'dns'].includes(t)) && !host) fail(errors, `host is required for ${t} monitors`);
+    if ((!partial && ['tcp', 'ssl', 'dns', 'domain'].includes(t)) && !host) fail(errors, `host is required for ${t} monitors`);
     if (host) out.host = host.slice(0, 253);
   }
   if (has('port')) {
@@ -105,6 +105,17 @@ export function validateMonitor(input, { partial = false } = {}) {
     if (n < 1 || n > 365) fail(errors, 'sslMinDaysLeft must be 1-365');
     else out.sslMinDaysLeft = Math.round(n);
   }
+  if (has('domainMinDaysLeft')) {
+    const n = num(input.domainMinDaysLeft) ?? 30;
+    if (n < 1 || n > 365) fail(errors, 'domainMinDaysLeft must be 1-365');
+    else out.domainMinDaysLeft = Math.round(n);
+  }
+  if (has('jsonPath')) {
+    const jp = String(input.jsonPath ?? '').trim().slice(0, 120);
+    if (jp && !/^[A-Za-z0-9_.\-]+$/.test(jp)) fail(errors, 'jsonPath must be a dot path like data.status (letters, digits, dots, dashes, underscores)');
+    else out.jsonPath = jp;
+  }
+  if (has('jsonExpected')) out.jsonExpected = str(input.jsonExpected, 200) ?? '';
   if (has('dnsRecordType')) {
     const rt = String(input.dnsRecordType ?? 'A').toUpperCase();
     if (!['A', 'AAAA', 'CNAME', 'NS', 'PTR', 'SOA', 'SRV', 'MX', 'TXT'].includes(rt)) fail(errors, 'dnsRecordType not supported');
@@ -187,6 +198,13 @@ export function validateChannel(input, { partial = false } = {}) {
       if (v && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) fail(errors, `${k} must be HH:MM (24h)`);
       else out[k] = v || '';
     }
+  }
+  if (has('reNotifySec')) {
+    // repeat policy (track 2-b): 0 disables; otherwise re-alert an OPEN incident
+    // at most this often, per channel, until it resolves.
+    const n = num(input.reNotifySec) ?? 0;
+    if (n < 0 || n > 86400) fail(errors, 'reNotifySec must be 0-86400 (0 disables re-notification)');
+    else out.reNotifySec = Math.round(n);
   }
   if (has('enabled')) out.enabled = bool(input.enabled) ?? true;
   if (errors.length) return { ok: false, errors };
