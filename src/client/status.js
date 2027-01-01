@@ -7,6 +7,12 @@
   'use strict';
   const rootEl = document.getElementById('status-root');
   const slug = decodeURIComponent((location.pathname.replace(/^\/status\//, '') || '').split('/')[0]);
+  // ?embed=1 renders a compact, chrome-less variant for iframe embedding: the
+  // page header row (title, theme toggle, powered-by) is hidden and paddings
+  // tighten. Data, live SSE and dark-mode awareness are unchanged.
+  const EMBED = new URLSearchParams(location.search).get('embed') === '1';
+  if (EMBED && document.body) document.body.classList.add('embed-mode');
+  if (EMBED) document.addEventListener('DOMContentLoaded', () => document.body.classList.add('embed-mode'));
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmtMs = (v) => (v == null ? '' : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`);
   const fmtAgo = (iso) => {
@@ -90,11 +96,11 @@
     const maintList = (maintenance ?? []);
     rootEl.innerHTML = `
     <div class="status-wrap">
-      <div class="status-top">
+      ${EMBED ? '' : `<div class="status-top">
         <h1>${esc(page.name)}</h1>
         <button class="btn ghost sm" id="theme-toggle" aria-label="Toggle dark mode">theme</button>
         <a class="btn ghost sm" href="/">Powered by Uptime Monitor</a>
-      </div>
+      </div>`}
       ${page.message ? `<p class="kv" style="margin:0 0 14px;font-size:13.5px">${esc(page.message)}</p>` : ''}
       <div class="status-banner ${esc(overall)}" role="status"><span class="dot"></span>${esc(bannerText)}</div>
 

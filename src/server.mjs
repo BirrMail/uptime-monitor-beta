@@ -112,7 +112,16 @@ async function notifyStatusSubscribers(monitor, incident, kind) {
   } catch (e) { log(`status subscriber notify failed: ${String(e).slice(0, 140)}`); }
 }
 
-const incidents = createIncidentEngine({ store, alerts, log, onIncidentEvent: notifyStatusSubscribers });
+const incidents = createIncidentEngine({
+  store, alerts, log,
+  // Every engine-side incident lifecycle event fans out BOTH to the realtime
+  // hub (dashboards kiosk walls subscribed over /api/rt get live open/ack/
+  // resolve frames) and to the status-page subscriber email hook.
+  onIncidentEvent: (m, inc, kind) => {
+    hub.publishIncident(String(m.orgId), inc);
+    return notifyStatusSubscribers(m, inc, kind);
+  },
+});
 
 // ── platform admin (env-credentialed, NEVER stored in the database) ──────────
 // A separate auth area: stateless HMAC-signed cookie minted only after the
