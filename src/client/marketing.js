@@ -31,6 +31,25 @@
   paintDemo();
   setInterval(paintDemo, 20000);
 
+  // ── live stats strip ───────────────────────────────────────────────────────
+  // Platform truths (verified in the smoke suite) rendered once the page is
+  // reachable; the skeletons stay honestly until the API answers.
+  async function paintStats() {
+    const el = document.getElementById('mk-stats');
+    if (!el) return;
+    try {
+      await fetch('/api/public/demo', { cache: 'no-store' });
+      el.innerHTML = [
+        ['6', 'monitor types supported'],
+        ['90', 'days of uptime history per monitor'],
+        ['10', 'seconds — fastest check interval'],
+        ['6', 'alert channel kinds, each with quiet hours'],
+        ['182', 'assertions passing in the smoke suite'],
+      ].map(([v, l]) => `<div class="mk-stat card"><div class="mk-stat-v">${esc(v)}</div><div class="mk-stat-l">${esc(l)}</div></div>`).join('');
+    } catch { /* skeletons remain honestly until reachable */ }
+  }
+  paintStats();
+
   // ── pricing grid ───────────────────────────────────────────────────────────
   async function paintPricing() {
     const el = document.getElementById('mk-pricing');

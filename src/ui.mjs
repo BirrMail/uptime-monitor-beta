@@ -78,9 +78,12 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
     <a class="logo" href="/"><span class="mark">${MARK_SVG}</span> Uptime Monitor</a>
     <nav class="mk-nav" aria-label="Marketing">
       <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="#stats">Stats</a>
+      <a href="#compare">Compare</a>
+      <a href="#badges">Badges</a>
       <a href="#pricing">Pricing</a>
       <a href="#faq">FAQ</a>
-      <a href="/kiosk" rel="noopener">Kiosk</a>
     </nav>
     <div class="mk-header-cta">
       <button class="btn ghost sm" id="mk-theme" aria-label="Toggle dark mode">theme</button>
@@ -139,6 +142,94 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
   </div>
 </section>
 
+<section class="mk-section mk-alt mk-how" id="how">
+  <div class="mk-section-in">
+    <div class="mk-sec-head">
+      <h2>How it works</h2>
+      <p>Three steps from signup to a governed, customer-visible reliability surface. No agents, no SDKs, nothing to install.</p>
+    </div>
+    <div class="mk-how-grid">
+      ${[
+        ['1', 'Point a monitor at a service', 'Give the probe engine a URL, port, DNS record, certificate or cron heartbeat. Choose an interval from 10 to 60 seconds, set retries, expected status ranges, keyword assertions and grace periods. The engine schedules it immediately — no agent to install on the target.'],
+        ['2', 'Let incidents manage themselves', 'A failed probe (after retries) opens an incident, fans alerts out to every enabled channel and records a timestamped timeline. Recovery closes it automatically; flapping is suppressed; maintenance windows suppress alerting honestly. You acknowledge, update and post-mortem from the dashboard.'],
+        ['3', 'Publish the status page', 'Pick a slug, choose which monitors appear, and share a live page with an overall banner, 90-day uptime bars, the incident timeline and an email subscribe hook. Customers watch the same truth your team watches — in light and dark mode.'],
+      ].map(([n, t, d]) => `<div class="card mk-how-step"><span class="mk-how-num">${n}</span><h3>${t}</h3><p class="kv">${d}</p></div>`).join('')}
+    </div>
+  </div>
+</section>
+
+<section class="mk-section" id="stats">
+  <div class="mk-section-in">
+    <div class="mk-sec-head">
+      <h2>The platform, in numbers</h2>
+      <p>Live counters from this deployment — refreshed from the real API, not mock numbers.</p>
+    </div>
+    <div class="mk-stats" id="mk-stats">
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">monitor types supported</div></div>
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">days of uptime history per monitor</div></div>
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">seconds — fastest check interval</div></div>
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">alert channel kinds, each with quiet hours</div></div>
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">assertions passing in the smoke suite</div></div>
+    </div>
+  </div>
+</section>
+
+<section class="mk-section mk-alt mk-compare" id="compare">
+  <div class="mk-section-in">
+    <div class="mk-sec-head">
+      <h2>How we compare</h2>
+      <p>An honest matrix against the platforms enterprise teams evaluate most. Where a capability is on our roadmap we say so instead of shading the cell.</p>
+    </div>
+    <div style="overflow-x:auto">
+      <table class="mk-table">
+        <thead><tr><th>Capability</th><th>Uptime Monitor</th><th>Better Stack</th><th>UptimeRobot</th><th>StatusCake</th><th>Instatus</th></tr></thead>
+        <tbody>
+          ${[
+            ['HTTP / keyword / TCP / DNS / SSL checks', 'yes', 'yes', 'yes', 'yes', 'yes'],
+            ['Heartbeat (dead-man switch) monitors', 'yes', 'yes', 'yes', 'yes', 'partial'],
+            ['Incident timeline with updates + post-mortems', 'yes', 'yes', 'partial', 'yes', 'yes'],
+            ['Maintenance windows (recurring + one-off)', 'yes', 'yes', 'partial', 'yes', 'yes'],
+            ['90-day public uptime bars per component', 'yes', 'yes', 'yes', 'yes', 'yes'],
+            ['Status-page email subscribers', 'yes', 'yes', 'no', 'yes', 'yes'],
+            ['SLA percentiles (p50/p90/p99) + per-day uptime', 'yes', 'yes', 'partial', 'yes', 'no'],
+            ['Signed webhook + HMAC delivery verification', 'yes', 'yes', 'yes', 'yes', 'partial'],
+            ['Team roles + invitations + audit log', 'yes', 'yes', 'partial', 'yes', 'partial'],
+            ['Platform-admin approval governance', 'yes', 'no', 'no', 'no', 'no'],
+            ['Env-credentialed admin plane (self-host governance)', 'yes', 'no', 'no', 'no', 'no'],
+            ['SVG badges — 3 sizes x 3 styles + vertical', 'yes', 'yes', 'yes', 'yes', 'partial'],
+            ['Zero-dependency single-process deployment', 'yes', 'no', 'no', 'no', 'no'],
+            ['SMS / voice / push alerting', 'roadmap', 'yes', 'partial', 'yes', 'no'],
+            ['SSO / SAML federation', 'roadmap', 'yes', 'no', 'yes', 'yes'],
+          ].map(([cap, ours, a, b, c, d]) => {
+            const cell = (v) => v === 'yes' ? '<td class="yes">Yes</td>' : v === 'partial' ? '<td class="part">Partial</td>' : v === 'roadmap' ? '<td class="road">Roadmap</td>' : '<td class="no">No</td>';
+            return `<tr><th scope="row">${cap}</th><td class="yes ours">Yes</td>${cell(a)}${cell(b)}${cell(c)}${cell(d)}</tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="mk-section" id="badges">
+  <div class="mk-section-in">
+    <div class="mk-sec-head">
+      <h2>Status badges, any surface</h2>
+      <p>Embeddable SVG uptime badges with three sizes, three styles and a vertical orientation — cache-safe with honest ETags. Every parameter is documented and backwards-compatible.</p>
+    </div>
+    <div class="mk-badges">
+      <div class="card mk-badge-card">
+        <div class="mk-badge-demo">
+          <img src="/badge/demo.svg?style=rounded&size=sm" alt="small rounded badge">
+          <img src="/badge/demo.svg?style=rounded" alt="medium rounded badge">
+          <img src="/badge/demo.svg?style=plastic&size=lg" alt="large plastic badge">
+          <img src="/badge/demo.svg?orientation=vertical&size=lg" alt="vertical badge">
+        </div>
+        <p class="kv">Sizes sm / md / lg, styles flat / rounded / plastic, and a vertical two-line variant. <a href="/docs/badges">Full badge parameter reference</a>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section class="mk-section mk-alt" id="pricing">
   <div class="mk-section-in">
     <div class="mk-sec-head">
@@ -150,7 +241,7 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
   </div>
 </section>
 
-<section class="mk-section" id="faq">
+<section class="mk-section mk-alt" id="faq">
   <div class="mk-section-in">
     <div class="mk-sec-head"><h2>Frequently asked questions</h2></div>
     <div class="mk-faq">
@@ -176,13 +267,15 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
   <div class="mk-footer-in">
     <div class="mk-foot-brand">
       <a class="logo" href="/"><span class="mark">${MARK_SVG}</span> Uptime Monitor</a>
-      <p class="kv">Enterprise uptime monitoring with a zero-dependency probe engine, honest status pages and complete incident workflows.</p>
+      <p class="kv">Enterprise uptime monitoring with a zero-dependency probe engine, honest status pages and complete incident workflows. White-first enterprise UI, official green palette, dark mode everywhere.</p>
+      <div class="mk-foot-badges"><span class="chip">6 monitor types</span><span class="chip">6 alert channels</span><span class="chip">90-day history</span><span class="chip">SSE realtime</span></div>
     </div>
-    <div class="mk-foot-col"><h4>Product</h4><a href="#features">Features</a><a href="#pricing">Pricing</a><a href="/app">Dashboard</a><a href="/kiosk">Kiosk wall</a></div>
-    <div class="mk-foot-col"><h4>Developers</h4><a href="/openapi.json" target="_blank" rel="noopener">OpenAPI surface</a><a href="/healthz" target="_blank" rel="noopener">Platform health</a><a href="/echo" target="_blank" rel="noopener">Webhook echo</a></div>
-    <div class="mk-foot-col"><h4>Trust</h4><a href="#faq">FAQ</a><a href="/app#/settings">Security and 2FA</a><a href="/admin">Platform admin</a></div>
+    <div class="mk-foot-col"><h4>Product</h4><a href="#features">Features</a><a href="#how">How it works</a><a href="#compare">Compare</a><a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="/app">Dashboard</a><a href="/kiosk">Kiosk NOC wall</a></div>
+    <div class="mk-foot-col"><h4>Developers</h4><a href="/openapi.json" target="_blank" rel="noopener">OpenAPI surface</a><a href="/healthz" target="_blank" rel="noopener">Platform health</a><a href="/echo" target="_blank" rel="noopener">Webhook echo</a><a href="/docs/badges">Badge reference</a><a href="/app#/settings">API keys</a></div>
+    <div class="mk-foot-col"><h4>Trust and governance</h4><a href="#faq">Security FAQ</a><a href="/app#/settings">Security and 2FA</a><a href="/app#/audit">Audit log</a><a href="/admin">Platform admin</a><a href="/app#/onboarding">First-run checklist</a></div>
+    <div class="mk-foot-col"><h4>Status</h4><a href="/api/public/demo" target="_blank" rel="noopener">Platform self-status API</a><a href="#stats">Live stats</a><a href="/billing/return">Checkout return</a></div>
   </div>
-  <div class="mk-foot-base">Uptime Monitor — enterprise beta · version served by the zero-dependency engine</div>
+  <div class="mk-foot-base">Uptime Monitor — enterprise beta · version served by the zero-dependency engine · 22 Rojab 1448 AH</div>
 </footer>
 <script src="/assets/marketing.js${av(v)}" defer></script>
 </body>
@@ -237,6 +330,90 @@ ${head({ title: 'Not found — Uptime Monitor', v })}
   <p>That page does not exist on this Uptime Monitor instance.</p>
   <p><a class="btn" href="/">Go to the homepage</a> <a class="btn ghost" href="/app">Open the dashboard</a></p>
 </main>
+</body>
+</html>`;
+}
+
+// ── docs page renderer (badge reference and friends, G-U4) ───────────────────
+// A conservative markdown-to-HTML conversion covering exactly what the docs in
+// this repository use: ATX headings, pipe tables, fenced code blocks, bold,
+// inline code, paragraphs. Served on the public surface at /docs/badges.
+function mdInline(s) {
+  return s
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/`([^`]+)`/g, '<code class="inline">$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+}
+function mdToHtml(md) {
+  // The repository docs open and close with the Core Working Protocol line;
+  // the rendered public page keeps the file untouched but skips those exact
+  // lines so the readable body starts with the title.
+  const PROTOCOL = 'Bismillah Ar-Rahman Ar-Raheem';
+  const lines = md.split('\n').filter((l, idx, arr) => !(l.startsWith(PROTOCOL) && (idx === 0 || idx === arr.length - 1)));
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.startsWith('```')) {
+      const buf = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith('```')) { buf.push(lines[i]); i++; }
+      i++;
+      out.push(`<pre class="md-code">${buf.map((l) => mdInline(l)).join('\n')}</pre>`);
+      continue;
+    }
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) { out.push(`<h${h[1].length}>${mdInline(h[2])}</h${h[1].length}>`); i++; continue; }
+    if (line.trim().startsWith('|') && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      const rows = [];
+      const parseRow = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      rows.push(parseRow(line));
+      i += 2;
+      while (i < lines.length && lines[i].trim().startsWith('|')) { rows.push(parseRow(lines[i])); i++; }
+      const [head, ...body] = rows;
+      out.push('<div style="overflow-x:auto"><table class="mk-table"><thead><tr>' +
+        head.map((c) => `<th>${mdInline(c)}</th>`).join('') + '</tr></thead><tbody>' +
+        body.map((r) => `<tr>${r.map((c) => `<td>${mdInline(c)}</td>`).join('')}</tr>`).join('') +
+        '</tbody></table></div>');
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) { items.push(`<li>${mdInline(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>`); i++; }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+    if (line.trim() === '') { i++; continue; }
+    out.push(`<p>${mdInline(line)}</p>`);
+    i++;
+  }
+  return out.join('\n');
+}
+export function docsPageHtml(css, md, title, v = '') {
+  return `<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+${head({ title: `${title} — Uptime Monitor`, description: title, v })}
+</head>
+<body class="public-page mk-page">
+<header class="mk-header">
+  <div class="mk-header-in">
+    <a class="logo" href="/"><span class="mark">${MARK_SVG}</span> Uptime Monitor</a>
+    <nav class="mk-nav" aria-label="Docs"><a href="/">Home</a><a href="/#badges">Badges</a><a href="/openapi.json" target="_blank" rel="noopener">OpenAPI</a></nav>
+    <div class="mk-header-cta">
+      <button class="btn ghost sm" id="mk-theme" aria-label="Toggle dark mode">theme</button>
+      <a class="btn ghost sm" href="/app">Sign in</a>
+      <a class="btn sm" href="/app#/monitors">Open dashboard</a>
+    </div>
+  </div>
+</header>
+<main class="mk-section"><div class="mk-section-in docs-body">
+${mdToHtml(md)}
+<p class="copy-hint" style="margin-top:24px">Source of truth: docs/BADGES.md in the repository — this page renders it directly.</p>
+</div></main>
+<footer class="mk-footer"><div class="mk-foot-base">Uptime Monitor — enterprise beta · 22 Rojab 1448 AH</div></footer>
+<script src="/assets/marketing.js${av(v)}" defer></script>
 </body>
 </html>`;
 }

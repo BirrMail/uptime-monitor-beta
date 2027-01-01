@@ -53,6 +53,9 @@ const STATUS_JS = readAsset('status.js');
 const KIOSK_JS = readAsset('kiosk.js');
 const MKT_JS = readAsset('marketing.js');
 const ADMIN_JS = readAsset('admin.js');
+// Docs surfaced on the public site are read from the repository docs/ at boot
+// so the page and the file can never disagree (G-U4).
+const BADGES_MD = fs.readFileSync(join(__dirname, '..', 'docs', 'BADGES.md'), 'utf8');
 // Content-hash asset version: every deploy yields fresh asset URLs (?v=…), so
 // edge/browser caches can never serve a stale client against a new server.
 const ASSET_V = crypto.createHash('sha256')
@@ -430,6 +433,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/' || p === '/index.html') return html(res, 200, ui.marketingHtml(APP_CSS, MKT_JS, ASSET_V));
     if (p === '/app' || p === '/app/' || p === '/index.html') return html(res, 200, ui.appHtml(APP_CSS, APP_JS, ASSET_V));
     if (p === '/kiosk') return html(res, 200, ui.kioskHtml(APP_CSS, KIOSK_JS, ASSET_V));
+    if (p === '/docs/badges') return html(res, 200, ui.docsPageHtml(APP_CSS, BADGES_MD, 'Status badge reference', ASSET_V));
     return html(res, 404, ui.notFoundHtml(APP_CSS, ASSET_V));
   } catch (e) {
     const status = e?.status ?? 500;
@@ -1182,26 +1186,51 @@ async function handleBadge(req, res, monitorId, url) {
     label = label.slice(0, 24);
   }
   const dims = { sm: { h: 18, fs: 10, ch: 5.6, pad: 6, rx: 2 }, md: { h: 20, fs: 11, ch: 6.4, pad: 8, rx: 3 }, lg: { h: 30, fs: 15, ch: 8.6, pad: 12, rx: 5 } }[size];
-  const labelW = Math.ceil(dims.pad + label.length * dims.ch);
-  const valueW = Math.ceil(dims.pad + value.length * dims.ch);
-  const width = labelW + valueW;
   const radius = style === 'flat' ? 0 : dims.rx;
   const gradient = style === 'flat'
     ? ''
     : `<linearGradient id="g" x2="0" y2="100%"><stop offset="0" stop-color="#fff" stop-opacity=".18"/><stop offset="1" stop-opacity=".06"/></linearGradient>`;
-  const gloss = style === 'plastic'
-    ? `<rect x="0.5" y="0.5" width="${width - 1}" height="${dims.h - 1}" rx="${radius}" fill="none" stroke="rgba(0,0,0,.35)"/>`
-    : '';
-  const overlay = style === 'flat' ? '' : `<rect width="${width}" height="${dims.h}" rx="${radius}" fill="url(#g)"/>`;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${dims.h}" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
-    gradient +
-    `<clipPath id="r"><rect width="${width}" height="${dims.h}" rx="${radius}"/></clipPath>` +
-    `<g clip-path="url(#r)"><rect width="${labelW}" height="${dims.h}" fill="#14532d"/><rect x="${labelW}" width="${valueW}" height="${dims.h}" fill="${color}"/>${overlay}</g>` +
-    gloss +
-    `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="600">` +
-    `<text x="${labelW / 2}" y="${(dims.h / 2 + dims.fs * 0.36).toFixed(1)}">${esc(label)}</text><text x="${labelW + valueW / 2}" y="${(dims.h / 2 + dims.fs * 0.36).toFixed(1)}">${esc(value)}</text></g></svg>`;
+  // orientation=vertical stacks the label band above the value band (G-U2);
+  // horizontal keeps the classic side-by-side layout. Both share sizing math.
+  const vertical = q.get('orientation') === 'vertical' || q.get('style') === 'vertical';
+  let svg;
+  if (vertical) {
+    const labelW = Math.ceil(dims.pad * 2 + label.length * dims.ch);
+    const valueW = Math.ceil(dims.pad * 2 + value.length * dims.ch);
+    const width = Math.max(labelW, valueW);
+    const bandH = dims.h;
+    const height = bandH * 2;
+    const gloss = style === 'plastic'
+      ? `<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" rx="${radius}" fill="none" stroke="rgba(0,0,0,.35)"/>`
+      : '';
+    const overlay = style === 'flat' ? '' : `<rect width="${width}" height="${height}" rx="${radius}" fill="url(#g)"/>`;
+    svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
+      gradient +
+      `<clipPath id="r"><rect width="${width}" height="${height}" rx="${radius}"/></clipPath>` +
+      `<g clip-path="url(#r)"><rect width="${width}" height="${bandH}" fill="#14532d"/><rect y="${bandH}" width="${width}" height="${bandH}" fill="${color}"/>${overlay}</g>` +
+      gloss +
+      `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="600">` +
+      `<text x="${width / 2}" y="${(bandH / 2 + dims.fs * 0.36).toFixed(1)}">${esc(label)}</text>` +
+      `<text x="${width / 2}" y="${(bandH + bandH / 2 + dims.fs * 0.36).toFixed(1)}">${esc(value)}</text></g></svg>`;
+  } else {
+    const labelW = Math.ceil(dims.pad + label.length * dims.ch);
+    const valueW = Math.ceil(dims.pad + value.length * dims.ch);
+    const width = labelW + valueW;
+    const height = dims.h;
+    const gloss = style === 'plastic'
+      ? `<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" rx="${radius}" fill="none" stroke="rgba(0,0,0,.35)"/>`
+      : '';
+    const overlay = style === 'flat' ? '' : `<rect width="${width}" height="${height}" rx="${radius}" fill="url(#g)"/>`;
+    svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
+      gradient +
+      `<clipPath id="r"><rect width="${width}" height="${height}" rx="${radius}"/></clipPath>` +
+      `<g clip-path="url(#r)"><rect width="${labelW}" height="${height}" fill="#14532d"/><rect x="${labelW}" width="${valueW}" height="${height}" fill="${color}"/>${overlay}</g>` +
+      gloss +
+      `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="600">` +
+      `<text x="${labelW / 2}" y="${(height / 2 + dims.fs * 0.36).toFixed(1)}">${esc(label)}</text><text x="${labelW + valueW / 2}" y="${(height / 2 + dims.fs * 0.36).toFixed(1)}">${esc(value)}</text></g></svg>`;
+  }
   // cache-safe: bounded max-age + honest ETag over exactly the rendered state
-  const etag = `W/"${sha256hex(`${monitorId}|${state}|${value}|${style}|${size}|${labelOverride ?? ''}`).slice(0, 20)}"`;
+  const etag = `W/"${sha256hex(`${monitorId}|${state}|${value}|${style}|${size}|${vertical ? 'v' : 'h'}|${labelOverride ?? ''}`).slice(0, 20)}"`;
   if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag }); return res.end(); }
   res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=60, stale-while-revalidate=300', etag, 'x-content-type-options': 'nosniff' });
   res.end(svg);
