@@ -411,9 +411,10 @@ tbody tr:hover { background: var(--brand-tint-2); }
 .auth-side-foot { margin-top: 26px; font-size: 11px; color: #a9d9c0; letter-spacing: .02em; }
 .auth-card {
   width: 100%; max-width: 440px; background: var(--card); border: 1px solid var(--line);
-  border-radius: 0 20px 20px 0; box-shadow: var(--shadow-lg); padding: 30px 28px;
+  border-radius: 20px; box-shadow: var(--shadow-lg); padding: 30px 28px;
 }
-@media (max-width: 760px) { .auth-card { border-radius: 20px; max-width: 440px; } }
+.auth-duo .auth-card { border-radius: 0 20px 20px 0; }
+@media (max-width: 760px) { .auth-duo .auth-card { border-radius: 20px; } }
 .auth-card .logo { margin-bottom: 16px; }
 .auth-title { font-size: 20px; letter-spacing: -.025em; margin: 2px 0 4px; }
 .auth-sub { color: var(--muted); font-size: 13px; margin: 0 0 16px; }

@@ -40,11 +40,11 @@
     try {
       await fetch('/api/public/demo', { cache: 'no-store' });
       el.innerHTML = [
-        ['6', 'monitor types supported'],
+        ['10s', 'seconds — fastest check interval'],
         ['90', 'days of uptime history per monitor'],
-        ['10', 'seconds — fastest check interval'],
         ['6', 'alert channel kinds, each with quiet hours'],
-        ['182', 'assertions passing in the smoke suite'],
+        ['4', 'plan tiers, admin-tunable prices'],
+        ['24/7', 'realtime via SSE, zero idle cost'],
       ].map(([v, l]) => `<div class="mk-stat card"><div class="mk-stat-v">${esc(v)}</div><div class="mk-stat-l">${esc(l)}</div></div>`).join('');
     } catch { /* skeletons remain honestly until reachable */ }
   }
@@ -81,6 +81,20 @@
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem('um-theme', next); } catch { /* private mode */ }
   });
+
+  // ── mobile menu (track 2-b): hamburger toggle for the sticky header ────────
+  const menuBtn = document.getElementById('mk-menu');
+  const mobileNav = document.getElementById('mk-mobile-nav');
+  if (menuBtn && mobileNav) {
+    menuBtn.addEventListener('click', () => {
+      const open = mobileNav.classList.toggle('open');
+      menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    mobileNav.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => {
+      mobileNav.classList.remove('open');
+      menuBtn.setAttribute('aria-expanded', 'false');
+    }));
+  }
 
   // ── billing return page: honest webhook-confirmation poller ───────────────
   const brState = document.getElementById('br-state');

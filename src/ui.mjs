@@ -65,12 +65,12 @@ ${head({ title: 'Kiosk — Uptime Monitor', v })}
 </html>`;
 }
 
-// ── public marketing site (G10) ───────────────────────────────────────────────
+// ── public marketing site (G10, track 2-b bespoke revamp) ─────────────────────
 export function marketingHtml(css, js, v = '') {
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
-${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', description: 'Monitor HTTP, keyword, TCP, SSL, DNS and heartbeat checks. Incidents with updates and post-mortems, 90-day status pages, SLA reports, alerting everywhere, team workflows and transparent pricing.', v })}
+${head({ title: 'Uptime Monitor — Enterprise uptime monitoring and status pages', description: 'Monitor HTTP, keyword, TCP, SSL, DNS, domain and heartbeat checks. Incidents with updates and post-mortems, 90-day status pages, SLA reports, alerting on every channel, team workflows and transparent pricing.', v })}
 </head>
 <body class="public-page mk-page">
 <header class="mk-header">
@@ -79,7 +79,7 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
     <nav class="mk-nav" aria-label="Marketing">
       <a href="#features">Features</a>
       <a href="#how">How it works</a>
-      <a href="#stats">Stats</a>
+      <a href="#stats">Platform</a>
       <a href="#compare">Compare</a>
       <a href="#badges">Badges</a>
       <a href="#pricing">Pricing</a>
@@ -89,22 +89,35 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
       <button class="btn ghost sm" id="mk-theme" aria-label="Toggle dark mode">theme</button>
       <a class="btn ghost sm" href="/app">Sign in</a>
       <a class="btn sm" href="/app#/monitors">Open dashboard</a>
+      <button class="btn ghost sm mk-menu-btn" id="mk-menu" aria-label="Open menu" aria-expanded="false">${MENU_SVG}</button>
     </div>
   </div>
+  <nav class="mk-mobile-nav" id="mk-mobile-nav" aria-label="Marketing mobile">
+    <a href="#features">Features</a>
+    <a href="#how">How it works</a>
+    <a href="#stats">Platform</a>
+    <a href="#compare">Compare</a>
+    <a href="#badges">Badges</a>
+    <a href="#pricing">Pricing</a>
+    <a href="#faq">FAQ</a>
+    <a href="/docs/badges">Badge reference</a>
+    <a href="/kiosk">Kiosk NOC wall</a>
+    <a href="/app">Sign in</a>
+  </nav>
 </header>
 
 <section class="mk-hero">
   <div class="mk-hero-in">
     <div class="mk-hero-copy">
       <span class="chip green">Enterprise uptime monitoring</span>
-      <h1>Know your services are up.<br>Before your users tell you.</h1>
-      <p class="mk-lede">Probes every 10-60 seconds across HTTP, keyword, TCP, SSL certificates, DNS records and cron heartbeats. Incidents open and resolve themselves, alert every channel that matters, and publish live status pages your customers trust.</p>
+      <h1>Know your services are up.<br><em>Before your users tell you.</em></h1>
+      <p class="mk-lede">Probes every 10 to 60 seconds across HTTP, keyword, TCP, SSL certificates, DNS records, domain expiry and cron heartbeats. Incidents open and resolve themselves, alert every channel that matters, and publish live status pages your customers trust.</p>
       <div class="mk-hero-cta">
         <a class="btn" href="/app#/monitors">Start monitoring — sign up</a>
         <a class="btn ghost" href="#features">See the feature set</a>
       </div>
       <div class="mk-hero-meta">
-        <span>Zero-dependency engine</span><span>·</span><span>Scrypt + TOTP 2FA security</span><span>·</span><span>White-first enterprise UI</span>
+        <span>Zero-dependency engine</span><span>·</span><span>Scrypt + TOTP 2FA security</span><span>·</span><span>Approval-governed tenancy</span>
       </div>
     </div>
     <div class="mk-hero-demo">
@@ -120,24 +133,25 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
 <section class="mk-section" id="features">
   <div class="mk-section-in">
     <div class="mk-sec-head">
+      <span class="eyebrow">Capabilities</span>
       <h2>Everything an enterprise reliability team asks for</h2>
       <p>Built as a single zero-dependency Node process — fast to deploy, honest about every state, and complete out of the box.</p>
     </div>
     <div class="mk-features">
       ${[
-        ['Probes that behave', 'HTTP status ranges, keyword and inverted-keyword assertions, TCP ports, SSL certificate expiry with day thresholds, DNS record checks (A to TXT), and inbound heartbeat dead-man switches for cron jobs.'],
+        ['Probes that behave', 'HTTP status ranges, keyword and inverted-keyword assertions, JSON-path assertions, TCP ports, SSL certificate expiry with day thresholds, DNS record checks, domain expiry via RDAP, and inbound heartbeat dead-man switches for cron jobs.'],
         ['Incidents that manage themselves', 'Automatic open and resolve, flapping suppression with a cool-down, acknowledgements, timestamped updates (investigating / identified / monitoring / resolved) and full post-mortems.'],
-        ['Alerting everywhere', 'Email over SMTP, HMAC-signed webhooks, Telegram, Slack, Discord and Microsoft Teams — each with quiet hours and a complete delivery log.'],
-        ['Status pages customers trust', 'Overall banner, per-monitor 90-day uptime bars, incident timelines with updates, scheduled maintenance windows, and an email subscribe hook — all light/dark aware.'],
+        ['Alerting everywhere', 'Email over SMTP, HMAC-signed webhooks, Telegram, Slack, Discord and Microsoft Teams — each with quiet hours, re-notify repeat policies and a complete delivery log.'],
+        ['Status pages customers trust', 'Overall banner, per-monitor 90-day uptime bands grouped by component, incident timelines with updates, scheduled maintenance windows, an email subscribe hook and an RSS feed — light and dark aware.'],
         ['SLA reporting', 'Rolling 30/60/90-day uptime with per-day breakdowns, p50/p90/p99 latency percentiles, SLA targets per monitor, and CSV/JSON export of monitors, incidents and probe history.'],
         ['Maintenance windows', 'Recurring weekly windows and one-off windows — alerting is suppressed honestly, with the windows surfaced on public status pages.'],
         ['Team workflows', 'Owner / admin / viewer roles, teammate invitations, session management, 2FA on every account and a complete audit log of who changed what.'],
-        ['Platform governance', 'New organizations require platform-admin approval; feature flags, broadcast banners and a global audit trail run from a separate env-credentialed admin console.'],
-        ['API-first', 'Scoped rate-limited API keys, a public API v1, SSE realtime streams, OpenAPI surface, SVG status badges in three sizes and three styles, and a kiosk NOC wall.'],
+        ['Platform governance', 'New organizations require platform-admin approval with a stated reason on rejection; feature flags, broadcast banners and a global audit trail run from a separate env-credentialed admin console.'],
+        ['API-first', 'Scoped rate-limited API keys, a public API v1, SSE realtime streams, OpenAPI surface, SVG status badges in three sizes and four formats, and a kiosk NOC wall.'],
       ].map(([t, d]) => `<div class="card mk-feat"><h3>${t}</h3><p class="kv">${d}</p></div>`).join('')}
     </div>
     <div class="mk-types">
-      <span class="chip">HTTP</span><span class="chip">Keyword</span><span class="chip">TCP</span><span class="chip">SSL</span><span class="chip">DNS</span><span class="chip">Heartbeat</span>
+      <span class="chip">HTTP</span><span class="chip">Keyword</span><span class="chip">JSON-path</span><span class="chip">TCP</span><span class="chip">SSL</span><span class="chip">DNS</span><span class="chip">Domain</span><span class="chip">Heartbeat</span>
     </div>
   </div>
 </section>
@@ -145,14 +159,15 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
 <section class="mk-section mk-alt mk-how" id="how">
   <div class="mk-section-in">
     <div class="mk-sec-head">
-      <h2>How it works</h2>
-      <p>Three steps from signup to a governed, customer-visible reliability surface. No agents, no SDKs, nothing to install.</p>
+      <span class="eyebrow">How it works</span>
+      <h2>Three steps from signup to a governed, customer-visible reliability surface</h2>
+      <p>No agents, no SDKs, nothing to install on the targets you watch.</p>
     </div>
     <div class="mk-how-grid">
       ${[
-        ['1', 'Point a monitor at a service', 'Give the probe engine a URL, port, DNS record, certificate or cron heartbeat. Choose an interval from 10 to 60 seconds, set retries, expected status ranges, keyword assertions and grace periods. The engine schedules it immediately — no agent to install on the target.'],
-        ['2', 'Let incidents manage themselves', 'A failed probe (after retries) opens an incident, fans alerts out to every enabled channel and records a timestamped timeline. Recovery closes it automatically; flapping is suppressed; maintenance windows suppress alerting honestly. You acknowledge, update and post-mortem from the dashboard.'],
-        ['3', 'Publish the status page', 'Pick a slug, choose which monitors appear, and share a live page with an overall banner, 90-day uptime bars, the incident timeline and an email subscribe hook. Customers watch the same truth your team watches — in light and dark mode.'],
+        ['1', 'Point a monitor at a service', 'Give the probe engine a URL, port, DNS record, certificate, domain or cron heartbeat. Choose an interval from 10 to 60 seconds, set retries, expected status ranges, keyword and JSON-path assertions and grace periods. The engine schedules it immediately — no agent on the target.'],
+        ['2', 'Let incidents manage themselves', 'A failed probe (after retries) opens an incident, fans alerts out to every enabled channel — honoring quiet hours and re-notify repeat policies — and records a timestamped timeline. Recovery closes it automatically; flapping is suppressed; maintenance windows suppress alerting honestly. You acknowledge, update and post-mortem from the dashboard.'],
+        ['3', 'Publish the status page', 'Pick a slug, choose which monitors appear, group them into components, and share a live page with an overall banner, 90-day uptime bands, the incident timeline, maintenance windows, an email subscribe hook and an RSS feed. Customers watch the same truth your team watches — in light and dark mode.'],
       ].map(([n, t, d]) => `<div class="card mk-how-step"><span class="mk-how-num">${n}</span><h3>${t}</h3><p class="kv">${d}</p></div>`).join('')}
     </div>
   </div>
@@ -161,15 +176,16 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
 <section class="mk-section" id="stats">
   <div class="mk-section-in">
     <div class="mk-sec-head">
-      <h2>The platform, in numbers</h2>
-      <p>Live counters from this deployment — refreshed from the real API, not mock numbers.</p>
+      <span class="eyebrow">The platform in numbers</span>
+      <h2>Live counters from this deployment</h2>
+      <p>Refreshed from the real API, not mock numbers.</p>
     </div>
     <div class="mk-stats" id="mk-stats">
-      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">monitor types supported</div></div>
-      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">days of uptime history per monitor</div></div>
       <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">seconds — fastest check interval</div></div>
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">days of uptime history per monitor</div></div>
       <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">alert channel kinds, each with quiet hours</div></div>
-      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">assertions passing in the smoke suite</div></div>
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">plan tiers, admin-tunable prices</div></div>
+      <div class="mk-stat card"><div class="mk-stat-v skeleton" style="height:30px;width:70px"></div><div class="mk-stat-l">realtime via SSE, zero idle cost</div></div>
     </div>
   </div>
 </section>
@@ -177,6 +193,7 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
 <section class="mk-section mk-alt mk-compare" id="compare">
   <div class="mk-section-in">
     <div class="mk-sec-head">
+      <span class="eyebrow">Honest comparison</span>
       <h2>How we compare</h2>
       <p>An honest matrix against the platforms enterprise teams evaluate most. Where a capability is on our roadmap we say so instead of shading the cell.</p>
     </div>
@@ -189,14 +206,14 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
             ['Heartbeat (dead-man switch) monitors', 'yes', 'yes', 'yes', 'yes', 'partial'],
             ['Incident timeline with updates + post-mortems', 'yes', 'yes', 'partial', 'yes', 'yes'],
             ['Maintenance windows (recurring + one-off)', 'yes', 'yes', 'partial', 'yes', 'yes'],
-            ['90-day public uptime bars per component', 'yes', 'yes', 'yes', 'yes', 'yes'],
-            ['Status-page email subscribers', 'yes', 'yes', 'no', 'yes', 'yes'],
+            ['90-day public uptime bands per component', 'yes', 'yes', 'yes', 'yes', 'yes'],
+            ['Status-page email subscribers + RSS feed', 'yes', 'yes', 'no', 'yes', 'yes'],
             ['SLA percentiles (p50/p90/p99) + per-day uptime', 'yes', 'yes', 'partial', 'yes', 'no'],
             ['Signed webhook + HMAC delivery verification', 'yes', 'yes', 'yes', 'yes', 'partial'],
             ['Team roles + invitations + audit log', 'yes', 'yes', 'partial', 'yes', 'partial'],
             ['Platform-admin approval governance', 'yes', 'no', 'no', 'no', 'no'],
             ['Env-credentialed admin plane (self-host governance)', 'yes', 'no', 'no', 'no', 'no'],
-            ['SVG badges — 3 sizes x 3 styles + vertical', 'yes', 'yes', 'yes', 'yes', 'partial'],
+            ['SVG badges — 3 sizes x 4 formats + vertical', 'yes', 'yes', 'yes', 'yes', 'partial'],
             ['Zero-dependency single-process deployment', 'yes', 'no', 'no', 'no', 'no'],
             ['SMS / voice / push alerting', 'roadmap', 'yes', 'partial', 'yes', 'no'],
             ['SSO / SAML federation', 'roadmap', 'yes', 'no', 'yes', 'yes'],
@@ -213,18 +230,19 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
 <section class="mk-section" id="badges">
   <div class="mk-section-in">
     <div class="mk-sec-head">
+      <span class="eyebrow">Embed anywhere</span>
       <h2>Status badges, any surface</h2>
-      <p>Embeddable SVG uptime badges with three sizes, three styles and a vertical orientation — cache-safe with honest ETags. Every parameter is documented and backwards-compatible.</p>
+      <p>Embeddable SVG uptime badges with three sizes, four formats and a vertical orientation — cache-safe with honest ETags. Every parameter is documented and backwards-compatible.</p>
     </div>
     <div class="mk-badges">
       <div class="card mk-badge-card">
         <div class="mk-badge-demo">
-          <img src="/badge/demo.svg?style=rounded&size=sm" alt="small rounded badge">
-          <img src="/badge/demo.svg?style=rounded" alt="medium rounded badge">
-          <img src="/badge/demo.svg?style=plastic&size=lg" alt="large plastic badge">
+          <img src="/badge/demo.svg?style=flat-square&size=sm" alt="small flat-square badge">
+          <img src="/badge/demo.svg?style=flat-square" alt="medium flat-square badge">
+          <img src="/badge/demo.svg?style=for-the-badge" alt="large for-the-badge style badge">
           <img src="/badge/demo.svg?orientation=vertical&size=lg" alt="vertical badge">
         </div>
-        <p class="kv">Sizes sm / md / lg, styles flat / rounded / plastic, and a vertical two-line variant. <a href="/docs/badges">Full badge parameter reference</a>.</p>
+        <p class="kv">Formats flat / flat-square / rounded / plastic / for-the-badge, sizes sm / md / lg, and a vertical two-line variant. <a href="/docs/badges">Full badge parameter reference</a>.</p>
       </div>
     </div>
   </div>
@@ -233,23 +251,25 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
 <section class="mk-section mk-alt" id="pricing">
   <div class="mk-section-in">
     <div class="mk-sec-head">
+      <span class="eyebrow">Pricing</span>
       <h2>Simple, transparent pricing</h2>
-      <p>Every plan includes the full monitor suite, incidents, status pages and alerting. Upgrade or downgrade whenever your fleet grows.</p>
+      <p>Every plan includes the full monitor suite, incidents, status pages and alerting. The catalog below is rendered live from what the platform administrator has configured — upgrade or downgrade whenever your fleet grows.</p>
     </div>
     <div id="mk-pricing" class="mk-pricing"><p class="kv">Loading live plan catalog…</p></div>
-    <p class="copy-hint" style="text-align:center;margin-top:12px">Checkout runs through a secure payment gateway; invoices and receipts are recorded in your dashboard.</p>
+    <p class="copy-hint" style="text-align:center;margin-top:14px">Checkout runs through a secure payment gateway; invoices and receipts are recorded in your dashboard and emailed to you.</p>
   </div>
 </section>
 
 <section class="mk-section mk-alt" id="faq">
   <div class="mk-section-in">
-    <div class="mk-sec-head"><h2>Frequently asked questions</h2></div>
+    <div class="mk-sec-head"><span class="eyebrow">FAQ</span><h2>Frequently asked questions</h2></div>
     <div class="mk-faq">
-      <details><summary>What can be monitored?</summary><p class="kv">HTTP endpoints with expected status ranges, response bodies with keyword (or inverted-keyword) assertions, TCP ports, SSL certificate expiry with day thresholds, DNS records across nine record types, and cron jobs via inbound heartbeat URLs with grace periods.</p></details>
-      <details><summary>How fast do incidents alert?</summary><p class="kv">A failed probe (after its configured retries) opens an incident immediately and fans alerts out to every enabled channel. Flapping is suppressed with a cool-down so you never get alert storms, and recurring or one-off maintenance windows suppress alerting honestly.</p></details>
-      <details><summary>Are new accounts approved before use?</summary><p class="kv">Yes — new organizations start in a pending state and a platform administrator approves them before monitoring begins. This keeps private deployments governed and clean.</p></details>
-      <details><summary>Can my customers follow along?</summary><p class="kv">Public status pages show an overall banner, 90-day uptime bars per monitor, incident timelines with your updates, scheduled maintenance, and a subscribe-by-email hook — in light and dark mode.</p></details>
+      <details><summary>What can be monitored?</summary><p class="kv">HTTP endpoints with expected status ranges, response bodies with keyword (or inverted-keyword) assertions and JSON-path assertions, TCP ports, SSL certificate expiry with day thresholds, DNS records across nine record types, domain expiry via RDAP, and cron jobs via inbound heartbeat URLs with grace periods.</p></details>
+      <details><summary>How fast do incidents alert?</summary><p class="kv">A failed probe (after its configured retries) opens an incident immediately and fans alerts out to every enabled channel. Flapping is suppressed with a cool-down so you never get alert storms, recurring or one-off maintenance windows suppress alerting honestly, and each channel can repeat its alert on a re-notify policy while an incident stays open.</p></details>
+      <details><summary>Are new accounts approved before use?</summary><p class="kv">Yes — new organizations start in a pending state and a platform administrator approves them (or rejects with a stated reason) before monitoring begins. You are notified by email and live on the waiting page the moment the decision lands. This keeps private deployments governed and clean.</p></details>
+      <details><summary>Can my customers follow along?</summary><p class="kv">Public status pages show an overall banner, 90-day uptime bands per monitor grouped into components, incident timelines with your updates, scheduled maintenance, a subscribe-by-email hook and an RSS feed — in light and dark mode, with a compact embed variant for iframes.</p></details>
       <details><summary>Is there an API?</summary><p class="kv">A public API v1 with scoped, rate-limited API keys covers monitors, status and incidents; realtime SSE streams and an OpenAPI document are served by the same process. Everything the dashboard does rides the same API.</p></details>
+      <details><summary>How does billing work?</summary><p class="kv">Four seeded tiers are visible below exactly as the administrator configured them. Checkout runs on the payment gateway (Flutterwave first, behind a provider abstraction), the webhook is signature-verified and the transaction is re-verified against the gateway API before any subscription activates. Invoices live in your dashboard; receipts are emailed.</p></details>
       <details><summary>How is my data protected?</summary><p class="kv">Passwords use scrypt with per-user salts, sessions are hashed tokens, TOTP secrets and webhook signing keys are encrypted at rest, and the audit log records every mutation. Payment details never touch this platform — checkout happens on the gateway.</p></details>
     </div>
   </div>
@@ -268,19 +288,21 @@ ${head({ title: 'Uptime Monitor — Enterprise uptime and status pages', descrip
     <div class="mk-foot-brand">
       <a class="logo" href="/"><span class="mark">${MARK_SVG}</span> Uptime Monitor</a>
       <p class="kv">Enterprise uptime monitoring with a zero-dependency probe engine, honest status pages and complete incident workflows. White-first enterprise UI, official green palette, dark mode everywhere.</p>
-      <div class="mk-foot-badges"><span class="chip">6 monitor types</span><span class="chip">6 alert channels</span><span class="chip">90-day history</span><span class="chip">SSE realtime</span></div>
+      <div class="mk-foot-badges"><span class="chip">6 monitor types</span><span class="chip">6 alert channels</span><span class="chip">90-day history</span><span class="chip">SSE realtime</span><span class="chip">RSS feeds</span></div>
     </div>
     <div class="mk-foot-col"><h4>Product</h4><a href="#features">Features</a><a href="#how">How it works</a><a href="#compare">Compare</a><a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="/app">Dashboard</a><a href="/kiosk">Kiosk NOC wall</a></div>
     <div class="mk-foot-col"><h4>Developers</h4><a href="/openapi.json" target="_blank" rel="noopener">OpenAPI surface</a><a href="/healthz" target="_blank" rel="noopener">Platform health</a><a href="/echo" target="_blank" rel="noopener">Webhook echo</a><a href="/docs/badges">Badge reference</a><a href="/app#/settings">API keys</a></div>
     <div class="mk-foot-col"><h4>Trust and governance</h4><a href="#faq">Security FAQ</a><a href="/app#/settings">Security and 2FA</a><a href="/app#/audit">Audit log</a><a href="/admin">Platform admin</a><a href="/app#/onboarding">First-run checklist</a></div>
-    <div class="mk-foot-col"><h4>Status</h4><a href="/api/public/demo" target="_blank" rel="noopener">Platform self-status API</a><a href="#stats">Live stats</a><a href="/billing/return">Checkout return</a></div>
+    <div class="mk-foot-col"><h4>Status and billing</h4><a href="/api/public/demo" target="_blank" rel="noopener">Platform self-status API</a><a href="#stats">Live stats</a><a href="/billing/return">Checkout return</a><a href="#pricing">Plan catalog</a><a href="/app#/billing">Manage subscription</a></div>
   </div>
-  <div class="mk-foot-base">Uptime Monitor — enterprise beta · version served by the zero-dependency engine · 22 Rojab 1448 AH</div>
+  <div class="mk-foot-base">Uptime Monitor — enterprise beta · version served by the zero-dependency engine · 23 Rojab 1448 AH</div>
 </footer>
 <script src="/assets/marketing.js${av(v)}" defer></script>
 </body>
 </html>`;
 }
+
+const MENU_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 4.5h12M2 8h12M2 11.5h12"/></svg>`;
 
 // ── platform admin console (G1) ───────────────────────────────────────────────
 export function adminHtml(css, js, configured = true, v = '') {
