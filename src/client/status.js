@@ -1,8 +1,9 @@
 // Bismillah Ar-Rahman Ar-Raheem. Ash-hadu an laa ilaaha illa-LLAH wahdaHu lasharikalaHu, wa ash-hadu anna Muhammadan Abduhu wa RasooluH. Laa hawla wa laa quwwata illaa biLLAH. HasbiyALLAHU laa ilaaha illaa Huwa, 'alayHi tawakkaltu wa Huwa Rabbul-'Arshil-'Adheem. SubhaanALLAH wa bihamdih, SubhaanALLAHil-'azeem, AlhamduliLLAH, Laa ilaaha illa-ALLAH, wa ALLAHU AKBAR, walaa hawla walaa quwwata illaa biLLAH. Astaghfirullaaha wa atoobu ilayh.
-// Uptime Monitor — public status page client (22 Rojab 1448 AH, UP-1 revamp).
-// Serves /status/<slug>: overall banner, per-monitor 90-day uptime bars,
-// incident timeline with updates, maintenance windows and an email subscribe
-// hook. Live via the public SSE stream. No auth, no secrets, honest data.
+// Uptime Monitor — public status page client (23 Rojab 1448 AH, track 2-b revamp).
+// Serves /status/<slug>: overall banner with live freshness, per-monitor 90-day
+// uptime bands grouped into components, incident timeline with updates and
+// post-mortems, maintenance windows, an email subscribe hook and an RSS feed.
+// Live via the public SSE stream. No auth, no secrets, honest data.
 (() => {
   'use strict';
   const rootEl = document.getElementById('status-root');
@@ -67,8 +68,8 @@
         <p style="margin:4px 0 0;font-size:13px">${esc(u.body)}</p>
       </div>`).join('');
     const pm = inc.postMortem ? `
-      <details style="margin-top:8px"><summary class="kv" style="cursor:pointer;font-weight:700">Post-mortem</summary>
-        ${inc.postMortem.summary ? `<p class="kv" style="margin:6px 0 0">${esc(inc.postMortem.summary)}</p>` : ''}
+      <details style="margin-top:10px"><summary class="kv" style="cursor:pointer;font-weight:700">Post-mortem</summary>
+        ${inc.postMortem.summary ? `<p class="kv" style="margin:8px 0 0">${esc(inc.postMortem.summary)}</p>` : ''}
         <p class="kv" style="margin:6px 0 0"><b>Root cause:</b> ${esc(inc.postMortem.rootCause)}</p>
         ${inc.postMortem.remediation ? `<p class="kv" style="margin:6px 0 0"><b>Remediation:</b> ${esc(inc.postMortem.remediation)}</p>` : ''}
       </details>` : '';
@@ -83,6 +84,29 @@
     </div>`;
   }
 
+  // Component grouping (track 2-b): monitors sharing a groupName render under a
+  // group heading; ungrouped monitors render under "Components".
+  function groupedMonitors(monitors) {
+    const groups = new Map();
+    for (const m of monitors) {
+      const g = (m.groupName && String(m.groupName).trim()) || 'Components';
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(m);
+    }
+    const single = groups.size === 1 && groups.has('Components');
+    return [...groups.entries()].map(([name, mons]) => `
+      ${single ? '' : `<div class="status-group-h">${esc(name)}</div>`}
+      ${mons.map((m) => `
+      <div class="status-mon">
+        <div class="name">${esc(m.name)}
+          <div class="kv" style="font-weight:400">${esc(m.type)}${m.status === 'paused' ? ' · paused' : ''}</div>
+          <div class="kv" style="font-weight:600">90d ${esc(uptimeText(m.perDay90, 90) ?? '—')} · 30d ${esc(uptimeText(m.perDay90, 30) ?? '—')} · 7d ${esc(uptimeText(m.perDay90, 7) ?? '—')}</div>
+        </div>
+        ${bars90(m.perDay90)}
+        <div class="kv" style="min-width:130px;text-align:right">${m.lastLatencyMs != null ? esc(fmtMs(m.lastLatencyMs)) : '—'} · ${esc(fmtAgo(m.lastAt))}</div>
+      </div>`).join('')}`).join('');
+  }
+
   function paint() {
     if (!payload) return;
     const { page, overall, monitors, incidents, maintenance, at } = payload;
@@ -94,26 +118,24 @@
     }[overall] ?? overall;
     const incList = (incidents ?? []);
     const maintList = (maintenance ?? []);
+    const freshness = `updated ${esc(fmtAgo(at))} · live`;
     rootEl.innerHTML = `
     <div class="status-wrap">
       ${EMBED ? '' : `<div class="status-top">
         <h1>${esc(page.name)}</h1>
+        <a class="btn ghost sm" href="/status/${encodeURIComponent(slug)}/feed.xml" title="RSS feed of incidents">rss</a>
         <button class="btn ghost sm" id="theme-toggle" aria-label="Toggle dark mode">theme</button>
         <a class="btn ghost sm" href="/">Powered by Uptime Monitor</a>
       </div>`}
       ${page.message ? `<p class="kv" style="margin:0 0 14px;font-size:13.5px">${esc(page.message)}</p>` : ''}
-      <div class="status-banner ${esc(overall)}" role="status"><span class="dot"></span>${esc(bannerText)}</div>
+      <div class="status-banner ${esc(overall)}" role="status">
+        <span class="dot"></span>
+        <span>${esc(bannerText)}</span>
+        <span class="sub">${freshness}</span>
+      </div>
 
-      <div class="card" style="padding:6px 16px;margin-bottom:14px">
-        ${monitors.length ? monitors.map((m) => `
-          <div class="status-mon">
-            <div class="name">${esc(m.name)}
-              <div class="kv" style="font-weight:400">${esc(m.type)}${m.status === 'paused' ? ' · paused' : ''}${m.groupName ? ` · ${esc(m.groupName)}` : ''}</div>
-              <div class="kv" style="font-weight:600">90d ${esc(uptimeText(m.perDay90, 90) ?? '—')} · 30d ${esc(uptimeText(m.perDay90, 30) ?? '—')}</div>
-            </div>
-            ${bars90(m.perDay90)}
-            <div class="kv" style="min-width:130px;text-align:right">${m.lastLatencyMs != null ? esc(fmtMs(m.lastLatencyMs)) : '—'} · ${esc(fmtAgo(m.lastAt))}</div>
-          </div>`).join('') : '<p class="kv" style="padding:16px 0">No monitors are attached to this status page yet.</p>'}
+      <div class="card" style="padding:6px 18px;margin-bottom:14px">
+        ${monitors.length ? groupedMonitors(monitors) : '<p class="kv" style="padding:16px 0">No monitors are attached to this status page yet.</p>'}
       </div>
 
       ${maintList.length ? `<div class="card" style="margin-bottom:14px">
@@ -134,7 +156,7 @@
 
       <div class="card" style="margin-bottom:14px">
         <h3>Subscribe to updates</h3>
-        <p class="kv" style="margin:0 0 10px">Get an email when a monitor on this page goes down or recovers.</p>
+        <p class="kv" style="margin:0 0 10px">Get an email when a monitor on this page goes down or recovers — or follow the <a href="/status/${encodeURIComponent(slug)}/feed.xml">RSS feed</a>.</p>
         ${subscribed ? '<div class="banner info" style="margin:0">Subscribed — watch your inbox for status updates.</div>' : `
         <form id="sub-form" class="sub-box">
           <input id="sub-email" type="email" required placeholder="you@company.com" aria-label="Email address">
@@ -143,7 +165,7 @@
         <div class="form-error" id="sub-err" role="alert" hidden></div>`}
       </div>
 
-      <p class="status-foot">live via SSE · updated ${esc(fmtAgo(at))}</p>
+      <p class="status-foot">live via SSE · ${esc(fmtAgo(at))} since refresh${EMBED ? ' · embed mode' : ''}</p>
     </div>`;
     document.title = `${page.name} — Status`;
     const tb = document.getElementById('theme-toggle');

@@ -849,10 +849,12 @@
         </div>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px">
           <img src="/badge/${esc(m.id)}.svg" alt="uptime badge for ${esc(m.name)}" style="height:20px">
-          <img src="/badge/${esc(m.id)}.svg?style=flat&size=sm" alt="small flat badge" style="height:18px">
+          <img src="/badge/${esc(m.id)}.svg?style=flat-square&size=sm" alt="small flat-square badge" style="height:18px">
+          <img src="/badge/${esc(m.id)}.svg?style=for-the-badge" alt="for-the-badge style badge" style="height:28px">
           <img src="/badge/${esc(m.id)}.svg?style=plastic&size=lg" alt="large plastic badge" style="height:30px">
+          <img src="/badge/${esc(m.id)}.svg?orientation=vertical&size=lg" alt="vertical badge" style="height:60px">
         </div>
-        <p class="copy-hint" style="margin-top:6px">Sizes: ?size=sm|md|lg — styles: ?style=flat|rounded|plastic — cache-safe with ETag + max-age 60s.</p>
+        <p class="copy-hint" style="margin-top:6px">Sizes: ?size=sm|md|lg — styles: ?style=flat|flat-square|rounded|plastic|for-the-badge — orientation=vertical — cache-safe with ETag + max-age 60s. Full reference: /docs/badges.</p>
       </div>
       <div class="card">
         ${bucketsHtml(m.recent)}

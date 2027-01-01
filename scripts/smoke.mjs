@@ -131,6 +131,8 @@ try {
     ok(gated.status === 403 && gated.json?.error?.code === 'ORG_NOT_ACTIVE', 'pending org cannot use the platform API');
     const adminPage = await fetch(`${BASE}/admin`);
     ok(adminPage.status === 200 && (await adminPage.text()).includes('admin-root'), 'GET /admin serves the platform admin console');
+    const adminAlias = await fetch(`${BASE}/platform-admin`);
+    ok(adminAlias.status === 200 && (await adminAlias.text()).includes('admin-root'), '2-b: GET /platform-admin alias serves the same console');
     const adminBad = await jfetch('/admin/session', { method: 'POST', body: { email: 'platform-admin@smoke.test', password: 'wrong' } });
     ok(adminBad.status === 401, 'admin login rejects wrong credentials');
     const adminNoDb = await jfetch('/api/admin/overview');
@@ -502,6 +504,9 @@ try {
     ok(subDup.status === 200 && dupJson.already === true, 'duplicate subscribe is idempotent', `${subDup.status} ${JSON.stringify(dupJson).slice(0, 120)}`);
     const subBad = await fetch(`${BASE}/status/${SLUG}/subscribe`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'not-an-email' }) });
     ok(subBad.status === 400, 'invalid subscriber email rejected');
+    const rss = await fetch(`${BASE}/status/${SLUG}/feed.xml`);
+    const rssText = await rss.text();
+    ok(rss.status === 200 && (rss.headers.get('content-type') ?? '').includes('application/rss+xml') && rssText.includes('<rss version="2.0"'), '2-b: status page RSS feed served');
     const api = await jfetch(`/status/${SLUG}/api`);
     ok(Array.isArray(api.json.incidents) && Array.isArray(api.json.maintenance), 'public payload carries incidents + maintenance arrays');
     ok(api.json.monitors.every((m) => Array.isArray(m.perDay90)), 'public payload carries 90-day uptime bars');
@@ -515,6 +520,12 @@ try {
     const plastic = await fetch(`${BASE}/badge/${monitorId}.svg?style=plastic&size=lg`);
     const plasticSvg = await plastic.text();
     ok(plastic.status === 200 && plasticSvg.includes('height="30"') && plasticSvg.includes('stroke="rgba(0,0,0,.35)"'), 'plastic lg badge served with gloss stroke');
+    const flatSquare = await fetch(`${BASE}/badge/${monitorId}.svg?style=flat-square`);
+    const flatSquareSvg = await flatSquare.text();
+    ok(flatSquare.status === 200 && flatSquareSvg.includes('rx="0"') && !flatSquareSvg.includes('linearGradient'), '2-b: flat-square badge is sharp and unglossed');
+    const ftb = await fetch(`${BASE}/badge/${monitorId}.svg?style=for-the-badge`);
+    const ftbSvg = await ftb.text();
+    ok(ftb.status === 200 && ftbSvg.includes('height="28"') && ftbSvg.includes('font-weight="800"') && ftbSvg.includes('letter-spacing="1"'), '2-b: for-the-badge format is tall, bold, uppercase-tracked');
     const etag = plastic.headers.get('etag');
     ok(!!etag, 'badge carries an ETag');
     const revalidate = await fetch(`${BASE}/badge/${monitorId}.svg?style=plastic&size=lg`, { headers: { 'if-none-match': etag } });

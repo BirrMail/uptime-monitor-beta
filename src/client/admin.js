@@ -51,7 +51,8 @@
     }
     rootEl.innerHTML = `<div class="pending-wrap"><div class="auth-card">
       <div class="logo"><span class="mark">A</span> Platform Admin</div>
-      <p class="kv" style="margin:0 0 12px">Separate administration area — app users sign in at <a href="/app">/app</a>.</p>
+      <h2 class="auth-title">Platform administration</h2>
+      <p class="auth-sub">Separate administration area — app users sign in at <a href="/app">/app</a>. Credentials come from the deployment environment and are never stored in the database.</p>
       <form id="admin-login">
         <label for="a-email">Admin email</label><input id="a-email" type="email" required autocomplete="username">
         <label for="a-pass">Admin password</label><input id="a-pass" type="password" required autocomplete="current-password">
@@ -81,7 +82,7 @@
     rootEl.innerHTML = `<div class="admin-wrap">
       <div class="admin-head">
         <span class="tag">Platform Admin</span>
-        <b style="flex:1">Uptime Monitor — global management</b>
+        <b style="flex:1;font-size:16px;letter-spacing:-.02em">Uptime Monitor — global management</b>
         <button class="btn ghost sm" id="ad-logout">Sign out</button>
         <button class="btn ghost sm" id="ad-theme" title="Toggle dark mode">theme</button>
       </div>

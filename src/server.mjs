@@ -438,7 +438,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/billing/webhook' && req.method === 'POST') return await handleBillingWebhook(req, res);
     if (p === '/billing/return' && req.method === 'GET') return html(res, 200, ui.billingReturnHtml(APP_CSS, MKT_JS, ASSET_V));
 
-    // ── platform admin surface (separate auth area: /admin pages + /api/admin) ──
+    // ── platform admin surface (separate auth area: /admin + /platform-admin pages, /api/admin) ──
+    if (p === '/platform-admin' || p === '/platform-admin/') return html(res, 200, ui.adminHtml(APP_CSS, ADMIN_JS, ADMIN_CONFIGURED, ASSET_V));
     if (p === '/admin' || p.startsWith('/admin/') || p.startsWith('/api/admin/')) return await handleAdminSurface(req, res, url, ip);
 
     // ── SSE realtime (session auth) ──
@@ -1205,10 +1206,13 @@ async function handleV1(req, res, url) {
 // ── badge SVG (G6): sizes sm/md/lg, styles flat/rounded/plastic, cache-safe ─────
 const BADGE_COLORS = { up: '#16a34a', down: '#dc2626', paused: '#64748b', unknown: '#64748b' };
 async function handleBadge(req, res, monitorId, url) {
-  const q = url.searchParams;
-  const style = ['flat', 'rounded', 'plastic'].includes(q.get('style')) ? q.get('style') : 'rounded';
-  const size = ['sm', 'md', 'lg'].includes(q.get('size')) ? q.get('size') : 'md';
-  const labelOverride = q.get('label');
+  // Formats (track 2-b): flat / flat-square / rounded / plastic / for-the-badge.
+  // flat, rounded and plastic keep their exact legacy rendering (backwards
+  // compatible with every existing embed); flat-square is the sharp-cornered
+  // shields convention; for-the-badge is the tall uppercase showpiece format.
+  const style = ['flat', 'rounded', 'plastic', 'flat-square', 'for-the-badge'].includes(q2s(url, 'style')) ? q2s(url, 'style') : 'rounded';
+  const size = ['sm', 'md', 'lg'].includes(q2s(url, 'size')) ? q2s(url, 'size') : 'md';
+  const labelOverride = q2s(url, 'label');
   const m = await store.get('monitors', monitorId);
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   let label = 'monitor', value = 'unknown', color = '#64748b', state = 'unknown';
@@ -1223,14 +1227,25 @@ async function handleBadge(req, res, monitorId, url) {
     if (s && s.total) value += ` ${Math.round((s.ok / s.total) * 1000) / 10}%`;
     label = label.slice(0, 24);
   }
+  const upright = style === 'for-the-badge';
+  if (upright) { label = label.toUpperCase().slice(0, 24); value = value.toUpperCase().slice(0, 28); }
   const dims = { sm: { h: 18, fs: 10, ch: 5.6, pad: 6, rx: 2 }, md: { h: 20, fs: 11, ch: 6.4, pad: 8, rx: 3 }, lg: { h: 30, fs: 15, ch: 8.6, pad: 12, rx: 5 } }[size];
-  const radius = style === 'flat' ? 0 : dims.rx;
-  const gradient = style === 'flat'
+  if (upright) {
+    dims.h = { sm: 24, md: 28, lg: 42 }[size];
+    dims.fs = { sm: 10, md: 11, lg: 16 }[size];
+    dims.ch = { sm: 7, md: 8, lg: 11 }[size];
+    dims.pad = { sm: 12, md: 15, lg: 22 }[size];
+    dims.rx = { sm: 4, md: 5, lg: 7 }[size];
+  }
+  const radius = (style === 'flat' || style === 'flat-square') ? 0 : dims.rx;
+  const gradient = (style === 'flat' || style === 'flat-square')
     ? ''
     : `<linearGradient id="g" x2="0" y2="100%"><stop offset="0" stop-color="#fff" stop-opacity=".18"/><stop offset="1" stop-opacity=".06"/></linearGradient>`;
   // orientation=vertical stacks the label band above the value band (G-U2);
   // horizontal keeps the classic side-by-side layout. Both share sizing math.
-  const vertical = q.get('orientation') === 'vertical' || q.get('style') === 'vertical';
+  const vertical = q2s(url, 'orientation') === 'vertical' || style === 'vertical';
+  const weight = upright ? '800' : '600';
+  const tracking = upright ? ` letter-spacing="1"` : '';
   let svg;
   if (vertical) {
     const labelW = Math.ceil(dims.pad * 2 + label.length * dims.ch);
@@ -1241,13 +1256,13 @@ async function handleBadge(req, res, monitorId, url) {
     const gloss = style === 'plastic'
       ? `<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" rx="${radius}" fill="none" stroke="rgba(0,0,0,.35)"/>`
       : '';
-    const overlay = style === 'flat' ? '' : `<rect width="${width}" height="${height}" rx="${radius}" fill="url(#g)"/>`;
+    const overlay = (style === 'flat' || style === 'flat-square') ? '' : `<rect width="${width}" height="${height}" rx="${radius}" fill="url(#g)"/>`;
     svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
       gradient +
       `<clipPath id="r"><rect width="${width}" height="${height}" rx="${radius}"/></clipPath>` +
       `<g clip-path="url(#r)"><rect width="${width}" height="${bandH}" fill="#14532d"/><rect y="${bandH}" width="${width}" height="${bandH}" fill="${color}"/>${overlay}</g>` +
       gloss +
-      `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="600">` +
+      `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="${weight}"${tracking}>` +
       `<text x="${width / 2}" y="${(bandH / 2 + dims.fs * 0.36).toFixed(1)}">${esc(label)}</text>` +
       `<text x="${width / 2}" y="${(bandH + bandH / 2 + dims.fs * 0.36).toFixed(1)}">${esc(value)}</text></g></svg>`;
   } else {
@@ -1258,13 +1273,13 @@ async function handleBadge(req, res, monitorId, url) {
     const gloss = style === 'plastic'
       ? `<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" rx="${radius}" fill="none" stroke="rgba(0,0,0,.35)"/>`
       : '';
-    const overlay = style === 'flat' ? '' : `<rect width="${width}" height="${height}" rx="${radius}" fill="url(#g)"/>`;
+    const overlay = (style === 'flat' || style === 'flat-square') ? '' : `<rect width="${width}" height="${height}" rx="${radius}" fill="url(#g)"/>`;
     svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
       gradient +
       `<clipPath id="r"><rect width="${width}" height="${height}" rx="${radius}"/></clipPath>` +
       `<g clip-path="url(#r)"><rect width="${labelW}" height="${height}" fill="#14532d"/><rect x="${labelW}" width="${valueW}" height="${height}" fill="${color}"/>${overlay}</g>` +
       gloss +
-      `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="600">` +
+      `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="${dims.fs}" font-weight="${weight}"${tracking}>` +
       `<text x="${labelW / 2}" y="${(height / 2 + dims.fs * 0.36).toFixed(1)}">${esc(label)}</text><text x="${labelW + valueW / 2}" y="${(height / 2 + dims.fs * 0.36).toFixed(1)}">${esc(value)}</text></g></svg>`;
   }
   // cache-safe: bounded max-age + honest ETag over exactly the rendered state
@@ -1273,6 +1288,9 @@ async function handleBadge(req, res, monitorId, url) {
   res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=60, stale-while-revalidate=300', etag, 'x-content-type-options': 'nosniff' });
   res.end(svg);
 }
+
+// Query helper kept tiny: url.searchParams.get with a safe default.
+function q2s(url, key) { const v = url.searchParams.get(key); return v === null ? '' : String(v); }
 
 // ── heartbeat inbound (dead-man switch) ─────────────────────────────────────
 async function handleHeartbeat(req, res, token) {
@@ -1383,6 +1401,30 @@ async function handleStatusPage(req, res, url) {
       confirmedAt: null, createdAt: new Date().toISOString(),
     });
     return json(res, 201, { ok: true, message: 'subscribed — you will receive status updates for this page' });
+  }
+  if (sub === 'feed.xml' && req.method === 'GET') {
+    // RSS 2.0 feed of the page's incident history (track 2-b): subscribers can
+    // follow incidents in any reader; honest and read-only, no auth.
+    const payload = await statusPagePayload(decodeURIComponent(slug));
+    if (!payload) return err(res, 404, 'NOT_FOUND', 'status page not found');
+    const escXml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const base = String(process.env.UPTIME_PUBLIC_BASE_URL || '').replace(/\/$/, '');
+    const items = (payload.incidents ?? []).slice(0, 40).map((i) => `    <item>
+      <title>${escXml(`${i.monitorName} ${i.status === 'resolved' ? 'recovered' : 'is down'}`)}</title>
+      <description>${escXml(i.summary ?? '')}</description>
+      <pubDate>${new Date(i.openedAt || Date.now()).toUTCString()}</pubDate>
+      <guid isPermaLink="false">${escXml(`incident-${i.id}`)}</guid>
+    </item>`).join('\n');
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>${escXml(payload.page.name)} — status</title>
+  <link>${escXml(base || '')}/status/${escXml(slug)}</link>
+  <description>Incident history for the ${escXml(payload.page.name)} status page.</description>
+  <language>en</language>
+  <ttl>10</ttl>
+${items}
+</channel></rss>`;
+    return raw(res, 200, xml, { 'content-type': 'application/rss+xml; charset=utf-8', 'cache-control': 'public, max-age=60' });
   }
   if (sub === 'rt' && req.method === 'GET') {
     const payload = await statusPagePayload(decodeURIComponent(slug));
