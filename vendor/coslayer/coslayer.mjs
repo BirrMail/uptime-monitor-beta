@@ -48,7 +48,7 @@
  * @property {string}  [prefix]    key prefix inside the bucket (default platform name)
  * @property {number}  [timeoutsMs] per-request timeout (default 15000)
  * @property {number}  [retries]   bounded retries on 5xx/transport (default 3)
- * @property {number}  [cacheTtlMs] table freshness TTL; 0 disables (default 3000)
+ * @property {number}  [cacheTtlMs] table freshness TTL; 0 disables (default 10000 — If-Match CAS keeps writes honest while repeated auth/store reads ride the cache)
  * @property {string}  [authSecret] HS256 session secret (else derived envs/creds)
  * @property {Object<string,CoslayerSchema>} [schemas] declarative collection schemas
  * @property {boolean|Object} [realtime] enable realtime watch/bus (default env-driven)
@@ -127,7 +127,7 @@ export function loadCoslayerConfig(prefix, overrides = {}) {
     // while failures surface in <6s; deployments can still override via
     // <PREFIX>_COSLAYER_RETRIES / <PREFIX>_COSLAYER_TIMEOUT_MS.
     retries: envInt(prefix, 'RETRIES', 3),
-    cacheTtlMs: Number(envVal(prefix, 'CACHE_TTL_MS', 3000)) || 0,
+    cacheTtlMs: Number(envVal(prefix, 'CACHE_TTL_MS', 10000)) || 0,
     authSecret: envVal(prefix, 'AUTH_SECRET') ?? process.env.BIRR_JWT_SECRET ?? process.env.FLEET_JWT_SECRET ?? sk,
     allowedOrigins: String(envVal(prefix, 'ALLOWED_ORIGIN', '') ?? '').split(',').map((s) => s.trim()).filter(Boolean),
     realtime: String(envVal(prefix, 'REALTIME', 'off')).toLowerCase() === 'on',
@@ -627,7 +627,7 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
   // default no matter which path built the config.
   if (!Number.isFinite(Number(cfg.timeoutsMs)) || Number(cfg.timeoutsMs) <= 0) cfg.timeoutsMs = 15000;
   if (!Number.isFinite(Number(cfg.retries)) || Number(cfg.retries) < 0) cfg.retries = 14;
-  if (!Number.isFinite(Number(cfg.cacheTtlMs)) || Number(cfg.cacheTtlMs) < 0) cfg.cacheTtlMs = 3000;
+  if (!Number.isFinite(Number(cfg.cacheTtlMs)) || Number(cfg.cacheTtlMs) < 0) cfg.cacheTtlMs = 10000;
   if (cfg.meterWindowMs === undefined) cfg.meterWindowMs = 250;
   const PLATFORM = String(prefix).toLowerCase();
   const log = logFn ?? ((m) => console.log(`[coslayer:${PLATFORM}] ${m}`));

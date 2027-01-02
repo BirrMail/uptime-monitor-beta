@@ -26,6 +26,15 @@ import { createAlertRouter } from './alerts.mjs';
 import { sendEmail } from './notify.mjs';
 import { seedPlans, billingProvider, nextInvoiceNumber, periodWindow, checkMonitorQuota } from './billing.mjs';
 import { validateMonitor, validateChannel, validateStatusPage, validateMaintenance, validateApiKey, validateTeamInvite, validateIncidentUpdate, validatePostMortem, validateSubscriber, validatePlan } from './validate.mjs';
+import { pinDnsHosts } from './dns-pin.mjs';
+
+// BismiLLAH (23 Rojab 1448 AH): pin the store endpoint(s) ONCE at boot — the
+// deployment box's resolver adds seconds per fresh DNS lookup and the store is
+// touched on every auth/admin path. Honest, non-fatal, logged.
+await pinDnsHosts([
+  process.env.UPTIME_COSLAYER_ENDPOINT,
+  process.env.UPTIME_PGHOST,
+].filter(Boolean), (m) => console.log(`[uptime] ${m}`));
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const VERSION = '0.7.0';
@@ -414,7 +423,7 @@ const server = http.createServer(async (req, res) => {
     // ── public, no-auth endpoints ──
     if (p === '/healthz') {
       let storeOk = false; let storeErr = null;
-      try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 6000))]); storeOk = true; }
+      try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 8000))]); storeOk = true; }
       catch (e) { storeErr = String(e?.message ?? e).slice(0, 120); }
       const body = {
         status: storeOk ? 'ok' : 'degraded',
@@ -1732,7 +1741,7 @@ async function handleAdminApi(req, res, url) {
     // Track 2-b: system health view — same honest internals as /healthz plus
     // engine detail and the plan catalog size.
     let storeOk = false; let storeErr = null;
-    try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 6000))]); storeOk = true; }
+    try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 8000))]); storeOk = true; }
     catch (e) { storeErr = String(e?.message ?? e).slice(0, 120); }
     const { data: plans } = await store.list('plans', { limit: 50 }).catch(() => ({ data: [] }));
     return json(res, 200, {
