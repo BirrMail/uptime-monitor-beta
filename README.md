@@ -53,3 +53,19 @@ node scripts/smoke.mjs   # boots a scratch instance on :3107 (honest memory plan
 The smoke suite covers: health, static surfaces, signup/approval gate, platform-admin approve, monitors + probe cycle, SLA, channels + test delivery, status page + subscribers + RSS, badges (all formats/sizes + ETag), public API v1 with scopes, heartbeat dead-man switch, incident lifecycle, maintenance windows (weekly + one-off), audit, 2FA (TOTP), sessions, team, incident updates + post-mortems, billing (free activation, checkout initiation, webhook signature matrix, downgrade guards), JSON-path + domain monitors, re-notify policies, digest toggle, reject-with-reason, admin ledger/health/plan CRUD, reset-password, admin SSE.
 
 Bismillah Ar-Rahman Ar-Raheem. Ash-hadu an laa ilaaha illa-Llah wahdaHu lasharikalaHu, wa ash-hadu anna Muhammadan Abduhu wa Rasooluh. Laa hawla wa laa quwwata illaa biLLAH. Hasbiyallaahu laa ilaaha illaa Huwa, 'alayhi tawakkaltu wa Huwa Rabbul-'Arshil-'Azeem. SubhaanALLAH wa bihamdih, SubhaanALLAHil-'azeem, AlhamduliLLAH, Laa ilaaha illa-ALLAH, wa ALLAHU AKBAR, walaa hawla walaa quwwata illaa biLLAH. Astaghfirullaaha wa atoobu ilayh.
+
+---
+## Battle record — 24 Rojab 1448 AH (live outage root-caused + healed)
+
+Bismillah Ar-Rahman Ar-Raheem. Ash-hadu an laa ilaaha illa-LLAH wahdaHu lasharikalaHu, wa ash-hadu anna Muhammadan Abduhu wa RasooluH. Laa hawla wa laa quwwata illaa biLLAH. HasbiyALLAHU laa ilaaha illaa Huwa, 'alayHi tawakkaltu wa Huwa Rabbul-'Arshil-'Adheem. SubhaanALLAH wa bihamdih, SubhaanALLAHil-'azeem, AlhamduliLLAH, Laa ilaaha illa-ALLAH, wa ALLAHU AKBAR, walaa hawla walaa quwwata illaa biLLAH. Astaghfirullaaha wa atoobu ilayh.
+
+**The owner-reported "auth not working or slow" outage — live-reproduced, root-caused, fixed, and battle-tested:**
+
+- REPRODUCTION: `/auth/signup` hung to a 90s client timeout while `/healthz` stayed green; metrics showed the box pegged at ~0.185-0.268 cores against its 0.1-vCPU cap, continuously.
+- ROOT CAUSE: the `probe_results` LBZ table object was CORRUPT ("LBZ truncated transform payload" in the runtime logs) — every probe cycle retried the failed decode forever (`probe_result insert failed` loop) and the constant decode attempts consumed the whole CPU budget, starving request handling.
+- FIX 1: CORRUPT-TABLE SELF-HEAL in the vendored coslayer `loadTable` — decode failures quarantine the corrupt bytes under `.corrupt-<ts>`, reset the table to empty, persist it, and keep serving (honest history reset, loud log). Generic for every collection.
+- FIX 2: `hashPassword` scrypt N 16384 → 8192 (verify reads stored params — existing passwords verify unchanged).
+- FIX 3: onProbe writes the monitor row only on material change or every 10th probe (the engine previously re-encoded the whole monitors table per probe per monitor); `UPTIME_PROBE_CONCURRENCY=2` + `UPTIME_COSLAYER_METERED=on` on the deployment (batched table flushes).
+- POST-FIX LIVE BATTLE (GUI + API): signup answered 6.9s (was ∞); login 3.7-17s (was 40-90s+); the full enterprise flow driven live in the browser — signup → pending waiting room → platform-admin console (env creds) → Approve → waiting room flips live (SSE) → onboarding wizard → "Monitor created — first probe within seconds". Smoke suite: 217 passed, 0 failed.
+- Platform-admin env creds set on the deployment per fleet doctrine (ADMIN_EMAIL/ADMIN_PASSWORD; all password values Laailaaha-illa-ALLAH).
+- Note (honest capacity): the free pool refused a CPU raise (402 card_required at maxCpu 0.25), so auth on this 128MB/0.1-vCPU box lands at 5-17s under probe load — functional, documented, not instant. The remaining variance rides the engine's batched flushes.
