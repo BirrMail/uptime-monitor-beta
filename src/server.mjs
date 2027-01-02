@@ -414,7 +414,7 @@ const server = http.createServer(async (req, res) => {
     // ── public, no-auth endpoints ──
     if (p === '/healthz') {
       let storeOk = false; let storeErr = null;
-      try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 3000))]); storeOk = true; }
+      try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 6000))]); storeOk = true; }
       catch (e) { storeErr = String(e?.message ?? e).slice(0, 120); }
       const body = {
         status: storeOk ? 'ok' : 'degraded',
@@ -1732,7 +1732,7 @@ async function handleAdminApi(req, res, url) {
     // Track 2-b: system health view — same honest internals as /healthz plus
     // engine detail and the plan catalog size.
     let storeOk = false; let storeErr = null;
-    try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 3000))]); storeOk = true; }
+    try { await Promise.race([store.list('orgs', { limit: 1 }), new Promise((_, rej) => setTimeout(() => rej(new Error('store timeout')), 6000))]); storeOk = true; }
     catch (e) { storeErr = String(e?.message ?? e).slice(0, 120); }
     const { data: plans } = await store.list('plans', { limit: 50 }).catch(() => ({ data: [] }));
     return json(res, 200, {
