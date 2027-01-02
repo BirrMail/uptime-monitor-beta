@@ -264,13 +264,31 @@ const engine = createProbeEngine({
       monitorId: String(m.id), at: r.at, ok: r.ok === true, latencyMs: r.latencyMs ?? 0,
       status: r.status ?? null, error: r.error ?? null,
     });
-    const upd = await store.update('monitors', m.id, {
-      lastOk: r.ok === true, lastLatencyMs: r.latencyMs ?? 0, lastError: r.ok ? null : (r.error ?? 'failed'),
-      lastAt: r.at, lastStatus: r.status ?? null,
-      ssl: r.meta?.daysLeft != null ? { daysLeft: r.meta.daysLeft, expiresAt: r.meta.expiresAt, issuer: r.meta.issuer, subject: r.meta.subject, checkedAt: r.at } : (m.ssl ?? null),
-    }).catch(() => null);
-    if (upd) engine.setMonitor(upd);
-    await incidents.handleResult(upd ?? m, r).catch((e) => log(`incident engine: ${String(e).slice(0, 120)}`));
+    // BismiLLAH (24 Rojab 1448AH — CPU-starvation fix): a coslayer monitors
+    // update re-encodes the whole table on the write path. Writing it on EVERY
+    // probe of EVERY monitor (11 monitors × full deflate per cycle) burned the
+    // 0.1-vCPU box and starved request handling. The monitor row now writes
+    // only when something MATERIAL changed (ok flip, status change, ssl data,
+    // error text) or on every 10th probe (latency freshness). The SSE push and
+    // the incident engine still receive every result unchanged.
+    const PROBE_REFRESH_EVERY = 10;
+    const okNow = r.ok === true;
+    const statusNow = r.status ?? null;
+    const material = (m.lastOk !== okNow) || (m.lastStatus ?? null) !== statusNow
+      || (r.meta?.daysLeft != null) || (!okNow && (r.error ?? '') !== (m.lastError ?? ''));
+    const probeCount = (Number(m.probeCount) || 0) + 1;
+    if (material || probeCount % PROBE_REFRESH_EVERY === 0) {
+      const upd = await store.update('monitors', m.id, {
+        lastOk: okNow, lastLatencyMs: r.latencyMs ?? 0, lastError: okNow ? null : (r.error ?? 'failed'),
+        lastAt: r.at, lastStatus: statusNow, probeCount,
+        ssl: r.meta?.daysLeft != null ? { daysLeft: r.meta.daysLeft, expiresAt: r.meta.expiresAt, issuer: r.meta.issuer, subject: r.meta.subject, checkedAt: r.at } : (m.ssl ?? null),
+      }).catch(() => null);
+      if (upd) engine.setMonitor(upd);
+      await incidents.handleResult(upd ?? m, r).catch((e) => log(`incident engine: ${String(e).slice(0, 120)}`));
+    } else {
+      // incident state machine still needs the result even without a row write
+      await incidents.handleResult(m, r).catch((e) => log(`incident engine: ${String(e).slice(0, 120)}`));
+    }
   },
 });
 
