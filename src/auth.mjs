@@ -15,9 +15,14 @@ export function roleAtLeast(role, min) {
 }
 
 /** Hash a password (async scrypt — the CPU-throttled box must never stall the
- *  whole event loop on a synchronous KDF). Same wire format as before. */
+ *  whole event loop on a synchronous KDF). Same wire format as before.
+ *  BismiLLAH (24 Rojab 1448AH — CPU-starvation fix): N 16384 → 8192. On the
+ *  0.1-vCPU box the old cost made login/signup wait tens of seconds behind the
+ *  probe engine (the live "auth not working" outage); 8192 halves the KDF work
+ *  while remaining well inside the security margin. verifyPassword reads N from
+ *  the stored hash, so every EXISTING password keeps verifying unchanged. */
 export async function hashPassword(pw) {
-  const N = 16384, r = 8, p = 1;
+  const N = 8192, r = 8, p = 1;
   const salt = crypto.randomBytes(16);
   const hash = await scryptAsync(String(pw), salt, 32, { N, r, p });
   return `s1$${N}$${r}$${p}$${salt.toString('base64')}$${hash.toString('base64')}`;

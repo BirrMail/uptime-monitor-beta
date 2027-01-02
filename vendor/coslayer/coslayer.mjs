@@ -812,8 +812,41 @@ export function createCoslayer({ prefix, collections, usersCol, schemas, realtim
       }
       if (!res.ok) { const detail = await res.text().catch(() => ''); throw Object.assign(new Error(`coslayer GET table failed (${res.status}): ${detail.slice(0, 140)}`), { status: 502, code: 'COSLAYER_READ' }); }
       etags.set(col, res.headers.get('etag'));
-      const raw = await lbzDecode(Buffer.from(await res.arrayBuffer()));
-      const parsed = JSON.parse(raw.toString('utf8'));
+      // BismiLLAH (24 Rojab 1448AH — CORRUPT-TABLE SELF-HEAL): a truncated or
+      // corrupted LBZ object (partial PUT, interrupted flush) used to fail the
+      // decode on EVERY subsequent read — the fleet probe engine then retried
+      // the same corrupt load forever (probe_result insert failed loop) and the
+      // constant decode attempts pegged the box's CPU budget, starving request
+      // handling (the live "auth not working" outage). The heal: quarantine the
+      // corrupt bytes once under .corrupt-<ts>, replace the table with a fresh
+      // empty one, and continue. History is lost honestly (and logged) — the
+      // platform keeps serving instead of wedging forever.
+      const body = Buffer.from(await res.arrayBuffer());
+      let raw;
+      try {
+        raw = await lbzDecode(body);
+      } catch (e) {
+        if (!/LBZ|lbz/.test(String(e?.message ?? e))) throw e;
+        const quarantineKey = `${tableKey(col)}.corrupt-${Date.now()}`;
+        try { await s3request(cfg, 'PUT', quarantineKey, '', body, { 'content-type': 'application/octet-stream' }); } catch { /* quarantine best-effort */ }
+        log(`${col}: corrupt LBZ quarantined (${e?.message ?? e}) — table reset to empty; probe/audit history for this collection starts fresh`);
+        const empty = { docs: new Map(), meta: { v: 1, schemaVersion: 0 }, loadedAt: Date.now() };
+        tables.set(col, empty); etags.set(col, null);
+        try { await persistTable(col, empty); } catch { /* the next write persists it */ }
+        return empty;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(raw.toString('utf8'));
+      } catch (e) {
+        const quarantineKey = `${tableKey(col)}.corrupt-${Date.now()}`;
+        try { await s3request(cfg, 'PUT', quarantineKey, '', body, { 'content-type': 'application/octet-stream' }); } catch { /* quarantine best-effort */ }
+        log(`${col}: corrupt table JSON quarantined (${e?.message ?? e}) — table reset to empty`);
+        const empty = { docs: new Map(), meta: { v: 1, schemaVersion: 0 }, loadedAt: Date.now() };
+        tables.set(col, empty); etags.set(col, null);
+        try { await persistTable(col, empty); } catch { /* the next write persists it */ }
+        return empty;
+      }
       const docs = new Map(Object.entries(parsed?.docs ?? {}));
       const meta = { v: 1, schemaVersion: Number(parsed?.meta?.schemaVersion ?? 0) };
       const t = { docs, meta, loadedAt: Date.now() };
